@@ -1,0 +1,138 @@
+# RoboCasa Causal Belief
+
+This branch adds a causal belief interface for finetuning and evaluating
+Cosmos-Policy-RoboCasa-Predict2-2B on long-horizon RoboCasa tasks.
+
+## Goal
+
+The base RoboCasa Cosmos policy is already strong. The goal of this fork is not
+to add more task text. Instead, it provides a compact online state summary that
+can track progress, action history, proprio motion, and recovery/staleness:
+
+```text
+RoboCasaBeliefState
+-> adapter_state_tokens [8,64]
+-> gated pcmb_crossattn
+-> action / future-state / value prediction
+```
+
+## Causal Input Contract
+
+At environment step `t`, belief may use:
+
+```text
+task description
+observations up to t
+proprio up to t
+actions executed before t
+time/task prior
+previous belief state
+```
+
+It must not use:
+
+```text
+current target action chunk a[t:t+H]
+future RGB/proprio
+future success labels
+evaluator success predicate
+simulator hidden object state
+manual StageSpec oracle
+```
+
+## Token Contract
+
+`RoboCasaBeliefState` emits `[8,64]` tokens. The current deterministic builder
+uses seven active tokens and leaves one reserved token:
+
+```text
+token 0: recurrent summary
+token 1: phase posterior
+token 2: executed action history
+token 3: proprio/contact/motion proxy
+token 4: stale/recovery proxy
+token 5: uncertainty/gate context
+token 6: static task context
+token 7: reserved
+```
+
+The current builder is intentionally auditable. It is a first-stage online
+belief, not a learned object-state estimator.
+
+## Important Files
+
+```text
+cosmos_policy/experiments/robot/robocasa/robocasa_belief_state.py
+cosmos_policy/datasets/robocasa_dataset.py
+cosmos_policy/experiments/robot/robocasa/run_robocasa_eval.py
+cosmos_policy/experiments/robot/cosmos_utils.py
+cosmos_policy/config/experiment/cosmos_policy_experiment_configs.py
+cosmos_policy/models/policy_text2world_model.py
+cosmos_policy/models/policy_video2world_model.py
+```
+
+## Experiment Config
+
+Use the RoboCasa causal-belief config:
+
+```text
+cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief
+```
+
+The inference/eval path uses the same RoboCasa eval script with:
+
+```text
+belief_mode=online
+```
+
+Useful eval ablations:
+
+```text
+belief_mode=none
+belief_mode=zero
+belief_mode=online
+belief_mode=shuffled
+belief_mode=task_only
+```
+
+`online` should outperform `zero` and `shuffled` for the belief to be useful.
+
+## Key Environment Flags
+
+```bash
+COSMOS_ADAPTER_STATE_USE_TYPED_TOKENS=true
+COSMOS_ADAPTER_STATE_MAX_TOKENS=8
+COSMOS_ADAPTER_STATE_TOKEN_FEATURE_DIM=64
+COSMOS_ADAPTER_STATE_INJECTION_MODE=pcmb_crossattn
+COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ENABLED=true
+COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_DIM=2048
+COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_NUM_QUERIES=8
+COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_GATE_INIT=0.05
+COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_INCLUDE_RAW_TOKENS=true
+COSMOS_ADAPTER_STATE_FREEZE_DIT=true
+COSMOS_ADAPTER_STATE_DIT_TRAINABLE_PATTERNS=belief_cross_attn,layer_norm_belief_attn,belief_cross_gate
+COSMOS_ADAPTER_STATE_POSITIVE_ZERO_LOSS_WEIGHT=0.03
+COSMOS_ADAPTER_STATE_POSITIVE_ZERO_MARGIN=0.001
+COSMOS_MEMORY_FRAME_VARIANT=online
+COSMOS_MEMORY_FRAME_MISSING_POLICY=error
+```
+
+These values document the current frozen-DiT belief-adapter stage. Future
+stronger training should add wrong/stale belief negatives and late-task/recovery
+weights.
+
+## Current Limitation
+
+The current belief provides causal progress/action/proprio/staleness signals,
+but it is not yet a visual object-state belief. For long-horizon completion, the
+next stage should strengthen the objective:
+
+```text
+correct belief vs zero belief
+correct belief vs wrong_phase / stale / shuffled belief
+late-task and recovery-weighted action loss
+partial policy adaptation after belief ablations separate
+```
+
+This is why the branch is documented as a causal-belief mainline rather than a
+finished leaderboard solution.

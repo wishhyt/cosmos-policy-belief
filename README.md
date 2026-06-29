@@ -1,4 +1,29 @@
-# Cosmos Policy: Fine-Tuning Video Models for Visuomotor Control and Planning
+# RoboCasa Causal-Belief Fork of Cosmos Policy
+
+This branch is a research fork of
+[`NVlabs/cosmos-policy`](https://github.com/NVlabs/cosmos-policy). It keeps the
+upstream Cosmos Policy codebase, but adds a RoboCasa long-horizon belief
+mainline:
+
+```text
+Cosmos-Policy-RoboCasa-Predict2-2B / RoboCasa memfix policy
+-> causal RoboCasaBeliefState
+-> adapter_state_tokens [8,64]
+-> gated pcmb_crossattn belief injection
+-> RoboCasa long-horizon training and eval ablations
+```
+
+For reviewers, start here instead of reading the whole upstream codebase:
+
+- [FORK_CHANGES.md](FORK_CHANGES.md): what this fork changes, grouped by file.
+- [ROBOCASA_CAUSAL_BELIEF.md](ROBOCASA_CAUSAL_BELIEF.md): method, training/eval contract, and important env flags.
+
+The original Cosmos Policy README is preserved below for upstream setup,
+installation, and citation context.
+
+---
+
+# Upstream Cosmos Policy: Fine-Tuning Video Models for Visuomotor Control and Planning
 
 <p align="center">
   <a href="https://arxiv.org/abs/2601.16163">Paper</a>&nbsp | <a href="https://research.nvidia.com/labs/dir/cosmos-policy/">Project Website</a>&nbsp | 🤗 <a href="https://huggingface.co/collections/nvidia/cosmos-policy">Models & Training Data</a>&nbsp | <a href="https://youtu.be/V2qdFD9n5BM">Summary Video</a>
