@@ -98,6 +98,7 @@ from cosmos_policy.experiments.robot.robocasa.robocasa_utils import (
     save_rollout_video,
     save_rollout_video_with_future_image_predictions,
 )
+from cosmos_policy.experiments.robot.robocasa.robocasa_belief_state import RoboCasaBeliefState
 from cosmos_policy.experiments.robot.robot_utils import DATE_TIME, log_message, setup_logging
 from cosmos_policy.utils.utils import jpeg_encode_image, set_seed_everywhere
 
@@ -218,6 +219,13 @@ class PolicyEvalConfig:
     randomize_cameras: bool = False                                      # Whether to randomize camera positions
 
     #################################################################################################################
+    # Causal belief adapter parameters
+    #################################################################################################################
+    belief_mode: str = "none"                                            # none|zero|online|shuffled|task_only
+    belief_max_tokens: int = 8                                           # Number of adapter_state_tokens
+    belief_token_feature_dim: int = 64                                   # Feature dim for each belief token
+
+    #################################################################################################################
     # Utils
     #################################################################################################################
     local_log_dir: str = "./experiments/logs"                            # Local directory for eval logs
@@ -226,6 +234,8 @@ class PolicyEvalConfig:
     use_wandb: bool = False                                              # Whether to also log results in Weights & Biases
     wandb_entity: str = "YOUR_ENTITY"                                    # Name of WandB entity
     wandb_project: str = "YOUR_PROJECT"                                  # Name of WandB project
+    save_rollout_videos: bool = True                                      # Whether to save rendered rollout videos
+    save_future_prediction_videos: bool = True                            # Whether to save videos with future image predictions
 
     seed: int = 195                                                      # Random seed (for reproducibility)
     randomize_seed: bool = False                                         # Whether to randomize the seed for sampling
@@ -263,6 +273,10 @@ def validate_config(cfg: PolicyEvalConfig) -> None:
     # Check parallel inference configuration
     if cfg.use_parallel_inference and cfg.num_queries_best_of_n <= 1:
         raise ValueError("Parallel inference is enabled but `num_queries_best_of_n <= 1`!")
+    if cfg.use_parallel_inference and cfg.belief_mode != "none":
+        raise ValueError("belief_mode currently supports serial inference only; set use_parallel_inference=False.")
+    if cfg.belief_mode not in {"none", "zero", "online", "shuffled", "task_only"}:
+        raise ValueError(f"Invalid belief_mode={cfg.belief_mode}")
 
 
 def prepare_observation(obs, flip_images: bool = False):
@@ -330,6 +344,13 @@ def create_robocasa_env(cfg: PolicyEvalConfig, seed=None, episode_idx=None):
     else:
         layout_and_style_ids = None
 
+    if os.environ.get("CUDA_VISIBLE_DEVICES"):
+        # robosuite validates MUJOCO_EGL_DEVICE_ID against the physical
+        # CUDA_VISIBLE_DEVICES value at import time. After CUDA remapping,
+        # MuJoCo's EGL device list is local to this process, so render on
+        # logical device 0 before creating the offscreen context.
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = "0"
+
     with open(CONTROLLER_CONFIGS_PATH, "rb") as pickle_file:
         controller_configs = pickle.load(pickle_file)
     # Create environment
@@ -381,6 +402,15 @@ def run_episode(
     success = False
     episode_length = 0
     action_queue = deque()
+    belief_state = None
+    if cfg.belief_mode != "none":
+        belief_state = RoboCasaBeliefState(
+            task_description=task_description,
+            task_name=cfg.task_name,
+            max_steps=max_steps,
+            max_tokens=cfg.belief_max_tokens,
+            feature_dim=cfg.belief_token_feature_dim,
+        )
     # Containers for episode replay images for saving videos
     replay_primary_images = []  # Left third-person camera
     replay_secondary_images = []  # Right third-person camera
@@ -404,6 +434,8 @@ def run_episode(
     # Main episode loop
     for t in range(max_steps):
         observation = prepare_observation(obs, cfg.flip_images)
+        if belief_state is not None:
+            belief_state.observe(observation=observation, proprio=observation["proprio"])
         # Store replay images for video saving
         replay_primary_images.append(observation["primary_image"])
         replay_secondary_images.append(observation["secondary_image"])
@@ -416,6 +448,10 @@ def run_episode(
             proprio_list.append(observation["proprio"])
         # Query policy for new action chunk
         if len(action_queue) == 0:
+            adapter_state_tokens = None
+            adapter_state_token_mask = None
+            if belief_state is not None:
+                adapter_state_tokens, adapter_state_token_mask = belief_state.tokens(cfg.belief_mode)
             # Use parallel inference if enabled
             if cfg.use_parallel_inference and worker_pool and worker_pool.initialized:
                 # Query model in parallel
@@ -455,6 +491,8 @@ def run_episode(
                         generate_future_state_and_value_in_parallel=not (
                             cfg.ar_future_prediction or cfg.ar_value_prediction or cfg.ar_qvalue_prediction
                         ),
+                        adapter_state_tokens=adapter_state_tokens,
+                        adapter_state_token_mask=adapter_state_token_mask,
                     )
                     query_time = time.time() - start_time
                     log_message(
@@ -734,6 +772,8 @@ def run_episode(
         # Execute action
         print(f"t: {t}, action: {action}")
         obs, reward, done, info = env.step(action)
+        if belief_state is not None:
+            belief_state.update_executed_action(action[:ACTION_DIM])
         episode_length += 1
         # Collect action data if enabled
         if cfg.data_collection:
@@ -856,21 +896,28 @@ def run_task(
         total_episodes += 1
         if success:
             total_successes += 1
-        # Save rollout video
-        rollout_data_dir = os.path.join(cfg.local_log_dir, "rollout_data", f"{task_name}--{DATE_TIME}")
-        os.makedirs(rollout_data_dir, exist_ok=True)
-        save_rollout_video(
-            replay_primary_images,
-            replay_secondary_images,
-            replay_wrist_images,
-            episode_idx,
-            success=success,
-            task_description=task_description,
-            rollout_data_dir=rollout_data_dir,
-            log_file=log_file,
+        should_save_artifacts = (
+            cfg.save_rollout_videos
+            or cfg.save_future_prediction_videos
+            or (cfg.data_collection and collected_data is not None)
         )
+        if should_save_artifacts:
+            rollout_data_dir = os.path.join(cfg.local_log_dir, "rollout_data", f"{task_name}--{DATE_TIME}")
+            os.makedirs(rollout_data_dir, exist_ok=True)
+        # Save rollout video
+        if cfg.save_rollout_videos:
+            save_rollout_video(
+                replay_primary_images,
+                replay_secondary_images,
+                replay_wrist_images,
+                episode_idx,
+                success=success,
+                task_description=task_description,
+                rollout_data_dir=rollout_data_dir,
+                log_file=log_file,
+            )
         # Save rollout video with future image predictions
-        if len(future_image_predictions_list) > 0:
+        if cfg.save_future_prediction_videos and len(future_image_predictions_list) > 0:
             # Extract future predictions from the list
             future_primary_image_predictions = None
             future_secondary_image_predictions = None

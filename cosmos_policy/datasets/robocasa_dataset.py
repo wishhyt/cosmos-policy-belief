@@ -22,6 +22,7 @@ Run this command to print a few samples from the RoboCasa dataset:
 import os
 import pickle
 import random
+import json
 
 import h5py
 import numpy as np
@@ -78,6 +79,15 @@ class RoboCasaDataset(Dataset):
         gamma: float = 0.99,
         lazy_load_demos: bool = False,
         skip_computing_dataset_statistics: bool = False,
+        use_adapter_state_tokens: bool = False,
+        adapter_state_max_tokens: int = 8,
+        adapter_state_token_feature_dim: int = 64,
+        memory_frame_manifest_path: str = "",
+        memory_frame_variant: str = "online",
+        memory_frame_missing_policy: str = "error",
+        return_memory_frame_negative: bool = False,
+        memory_frame_negative_variant: str = "shuffled",
+        **unused_kwargs,
     ):
         """
         Initialize RoboCasa dataset for training.
@@ -127,6 +137,43 @@ class RoboCasaDataset(Dataset):
         self.return_value_function_returns = return_value_function_returns
         self.gamma = gamma
         self.lazy_load_demos = lazy_load_demos
+        self.use_adapter_state_tokens = bool(use_adapter_state_tokens)
+        self.adapter_state_max_tokens = int(adapter_state_max_tokens)
+        self.adapter_state_token_feature_dim = int(adapter_state_token_feature_dim)
+        self.memory_frame_manifest_path = memory_frame_manifest_path
+        self.memory_frame_variant = memory_frame_variant
+        self.memory_frame_missing_policy = memory_frame_missing_policy
+        self.return_memory_frame_negative = bool(return_memory_frame_negative)
+        self.memory_frame_negative_variant = memory_frame_negative_variant
+
+        allowed_unused_kwargs = {
+            # These can leak in from the local LIBERO memory-frame configs when
+            # LazyDict recursively merges the RoboCasa experiment with its base.
+            "use_memory_frame",
+            "use_adapter_state",
+            "adapter_state_dim",
+            "use_adapter_state_tokens",
+            "adapter_state_max_tokens",
+            "adapter_state_token_feature_dim",
+            "memory_frame_manifest_path",
+            "memory_frame_variant",
+            "memory_frame_dim",
+            "memory_frame_missing_policy",
+            "memory_frame_filter_samples",
+            "memory_manifest_sample_mode",
+            "memory_manifest_lazy_load",
+            "memory_manifest_policy_sample_prob",
+            "memory_manifest_world_sample_prob",
+            "memory_manifest_value_sample_prob",
+            "memory_manifest_value_mode",
+            "lazy_episode_cache_size",
+            "memory_text_field",
+            "return_memory_frame_negative",
+            "memory_frame_negative_variant",
+        }
+        unexpected_unused_kwargs = set(unused_kwargs) - allowed_unused_kwargs
+        if unexpected_unused_kwargs:
+            raise TypeError(f"Unexpected RoboCasaDataset kwargs: {sorted(unexpected_unused_kwargs)}")
 
         assert self.use_wrist_images or self.use_third_person_images, (
             "Must use at least one of wrist images or third-person images!"
@@ -260,6 +307,8 @@ class RoboCasaDataset(Dataset):
                                 proprio=proprio,
                                 actions=actions,
                                 command=command,
+                                hdf5_path=file,
+                                demo_key=demo_key,
                                 num_steps=num_steps,
                                 returns=returns.copy() if returns is not None else None,
                             )
@@ -277,6 +326,30 @@ class RoboCasaDataset(Dataset):
         if t5_text_embeddings_path != "":
             with open(t5_text_embeddings_path, "rb") as file:
                 self.t5_text_embeddings = pickle.load(file)
+
+        if self.use_adapter_state_tokens:
+            if not self.memory_frame_manifest_path:
+                raise ValueError(
+                    "use_adapter_state_tokens=True requires memory_frame_manifest_path for RoboCasaDataset."
+                )
+            self._adapter_state_tokens_by_key = self._load_adapter_state_tokens_manifest(
+                self.memory_frame_manifest_path, self.memory_frame_variant
+            )
+            self._adapter_state_tokens_negative_by_key = (
+                self._load_adapter_state_tokens_manifest(
+                    self.memory_frame_manifest_path, self.memory_frame_negative_variant
+                )
+                if self.return_memory_frame_negative
+                else {}
+            )
+            print(
+                "Loaded RoboCasa adapter_state_tokens manifest: "
+                f"{len(self._adapter_state_tokens_by_key)} keys "
+                f"(variant={self.memory_frame_variant}, path={self.memory_frame_manifest_path})"
+            )
+        else:
+            self._adapter_state_tokens_by_key = {}
+            self._adapter_state_tokens_negative_by_key = {}
 
         # Calculate dataset statistics if the stats file doesn't exist and we're not skipping this step
         if not skip_computing_dataset_statistics:
@@ -590,6 +663,8 @@ class RoboCasaDataset(Dataset):
                 proprio=proprio,
                 actions=actions,
                 command=episode_metadata["command"],
+                hdf5_path=file_path,
+                demo_key=demo_key,
                 num_steps=episode_metadata["num_steps"],
                 is_jpeg=episode_metadata["is_jpeg"],
             )
@@ -695,12 +770,128 @@ class RoboCasaDataset(Dataset):
                 proprio=proprio,
                 actions=actions,
                 command=episode_metadata["command"],
+                hdf5_path=file_path,
+                demo_key=episode_metadata.get("demo_key", ""),
                 num_steps=episode_metadata["num_steps"],
                 success=episode_metadata["success"],
                 is_jpeg=episode_metadata["is_jpeg"],
             )
 
             return episode_data
+
+    @staticmethod
+    def _memory_lookup_keys(hdf5_path: str, demo_key: str, frame_start: int):
+        frame = int(frame_start)
+        demo = str(demo_key or "")
+        candidates = []
+        for path in (
+            str(hdf5_path or ""),
+            os.path.abspath(str(hdf5_path or "")) if hdf5_path else "",
+            os.path.realpath(str(hdf5_path or "")) if hdf5_path else "",
+            os.path.basename(str(hdf5_path or "")) if hdf5_path else "",
+        ):
+            if path:
+                candidates.append(f"{path}|{demo}|{frame}")
+        # Preserve order while removing duplicates.
+        return tuple(dict.fromkeys(candidates))
+
+    def _zero_adapter_state_tokens(self):
+        return (
+            np.zeros((self.adapter_state_max_tokens, self.adapter_state_token_feature_dim), dtype=np.float32),
+            np.zeros(self.adapter_state_max_tokens, dtype=np.float32),
+            np.asarray(1.0, dtype=np.float32),
+            np.asarray(0.0, dtype=np.float32),
+        )
+
+    def _load_adapter_state_tokens_manifest(self, path: str, variant: str) -> dict:
+        if not path:
+            return {}
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"memory_frame_manifest_path does not exist: {path}")
+        expected_shape = (self.adapter_state_max_tokens, self.adapter_state_token_feature_dim)
+        mapping = {}
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                row_variant = row.get("memory_variant", row.get("variant", "online"))
+                if row_variant != variant:
+                    continue
+                tokens_src = row.get("adapter_state_tokens", row.get("online_tokens"))
+                if tokens_src is None:
+                    if self.memory_frame_missing_policy == "error":
+                        raise KeyError(f"Missing adapter_state_tokens for variant={variant} in {path}")
+                    continue
+                tokens = np.asarray(tokens_src, dtype=np.float32)
+                if tokens.shape != expected_shape:
+                    raise ValueError(
+                        f"Expected adapter_state_tokens shape {expected_shape}, got {tokens.shape} in {path}"
+                    )
+                mask_src = row.get("adapter_state_token_mask", row.get("online_token_mask", []))
+                mask = np.asarray(mask_src, dtype=np.float32).reshape(-1)
+                if mask.size == 0:
+                    mask = (np.linalg.norm(tokens, axis=1) > 0).astype(np.float32)
+                if mask.shape[0] != self.adapter_state_max_tokens:
+                    raise ValueError(
+                        f"Expected adapter_state_token_mask length {self.adapter_state_max_tokens}, "
+                        f"got {mask.shape[0]} in {path}"
+                    )
+                key_info = row.get("key", {}) if isinstance(row.get("key", {}), dict) else {}
+                hdf5_path = row.get("hdf5_path", key_info.get("hdf5_path", ""))
+                demo_key = row.get("demo_key", key_info.get("demo_key", ""))
+                frame_start = row.get("frame_start", key_info.get("frame_start"))
+                if frame_start is None:
+                    raise KeyError(f"Missing frame_start in {path}")
+                sample_weight = np.asarray(float(row.get("sample_weight", 1.0)), dtype=np.float32)
+                pz_weight = np.asarray(
+                    float(row.get("adapter_state_positive_zero_weight", row.get("belief_utility_weight", 0.0))),
+                    dtype=np.float32,
+                )
+                entry = {
+                    "tokens": tokens.astype(np.float32, copy=True),
+                    "mask": mask.astype(np.float32, copy=True),
+                    "sample_weight": sample_weight,
+                    "adapter_state_positive_zero_weight": pz_weight,
+                }
+                for key in self._memory_lookup_keys(hdf5_path, demo_key, int(frame_start)):
+                    mapping[key] = entry
+        return mapping
+
+    def _lookup_adapter_state_tokens_from_mapping(self, mapping: dict, episode_data: dict, relative_step_idx: int):
+        if not self.use_adapter_state_tokens:
+            return self._zero_adapter_state_tokens()
+        hdf5_path = episode_data.get("hdf5_path", "")
+        demo_key = episode_data.get("demo_key", "")
+        for key in self._memory_lookup_keys(hdf5_path, demo_key, relative_step_idx):
+            entry = mapping.get(key)
+            if entry is not None:
+                return (
+                    entry["tokens"].copy(),
+                    entry["mask"].copy(),
+                    entry["sample_weight"].copy(),
+                    entry["adapter_state_positive_zero_weight"].copy(),
+                )
+        if self.memory_frame_missing_policy == "error":
+            raise KeyError(
+                "Missing adapter_state_tokens for "
+                f"hdf5_path={hdf5_path}, demo_key={demo_key}, frame_start={relative_step_idx}, "
+                f"variant={self.memory_frame_variant}. Rebuild the RoboCasa causal belief manifest or set "
+                "memory_frame_missing_policy='zero' for diagnostics."
+            )
+        return self._zero_adapter_state_tokens()
+
+    def _lookup_adapter_state_tokens(self, episode_data: dict, relative_step_idx: int):
+        return self._lookup_adapter_state_tokens_from_mapping(
+            self._adapter_state_tokens_by_key, episode_data, relative_step_idx
+        )
+
+    def _lookup_adapter_state_tokens_negative(self, episode_data: dict, relative_step_idx: int):
+        if not self.return_memory_frame_negative:
+            return self._zero_adapter_state_tokens()
+        return self._lookup_adapter_state_tokens_from_mapping(
+            self._adapter_state_tokens_negative_by_key, episode_data, relative_step_idx
+        )
 
     def __len__(self):
         """Returns the total number of samples in the dataset."""
@@ -1039,6 +1230,19 @@ class RoboCasaDataset(Dataset):
         else:
             value_function_return = float("-100")  # Just a placeholder
 
+        (
+            adapter_state_tokens,
+            adapter_state_token_mask,
+            sample_weight,
+            adapter_state_positive_zero_weight,
+        ) = self._lookup_adapter_state_tokens(episode_data, relative_step_idx)
+        (
+            adapter_state_tokens_negative,
+            adapter_state_token_mask_negative,
+            _sample_weight_negative,
+            _adapter_state_positive_zero_weight_negative,
+        ) = self._lookup_adapter_state_tokens_negative(episode_data, relative_step_idx)
+
         sample_dict = {
             "video": images,
             "command": episode_data["command"],
@@ -1074,6 +1278,12 @@ class RoboCasaDataset(Dataset):
             "future_image_latent_idx": future_image_latent_idx if self.use_third_person_images else -1,
             "future_image2_latent_idx": future_image2_latent_idx if self.use_third_person_images else -1,
             "value_function_return": value_function_return,
+            "adapter_state_tokens": adapter_state_tokens,
+            "adapter_state_token_mask": adapter_state_token_mask,
+            "adapter_state_tokens_negative": adapter_state_tokens_negative,
+            "adapter_state_token_mask_negative": adapter_state_token_mask_negative,
+            "sample_weight": sample_weight,
+            "adapter_state_positive_zero_weight": adapter_state_positive_zero_weight,
         }
 
         return sample_dict

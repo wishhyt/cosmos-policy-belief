@@ -24,7 +24,7 @@ import shutil
 import time
 import traceback
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import requests
@@ -40,6 +40,7 @@ from cosmos_policy._src.predict2.inference.get_t5_emb import get_text_embedding
 from cosmos_policy._src.predict2.utils.model_loader import load_model_from_checkpoint
 from cosmos_policy.constants import ACTION_DIM
 from cosmos_policy.datasets.dataset_utils import apply_jpeg_compression_np, resize_images
+from cosmos_policy.models.memory_slot_success import memory_slot_success_probability_from_latents
 from cosmos_policy.utils.utils import duplicate_array
 
 # Initialize important constants
@@ -78,6 +79,11 @@ def get_latent_indices_from_model_config(model):
                       future_proprio, future_wrist, future_third_person_img, value]
             Returns: (1, 3, 5, 7)
 
+        LIBERO + memory frame (state_t=10, min_conditional_frames=5):
+            Sequence: [blank, curr_proprio, memory_frame, curr_wrist_img, curr_third_person_img, action,
+                      future_proprio, future_wrist, future_third_person_img, value]
+            Returns: (1, 4, 6, 8)
+
         RoboCasa (state_t=11, min_conditional_frames=5):
             Sequence: [blank, curr_proprio, curr_wrist_img, curr_third_person_img_left, curr_third_person_img_right, action,
                       future_proprio, future_wrist_img, future_third_person_img_left, future_third_person_img_right, value]
@@ -94,6 +100,9 @@ def get_latent_indices_from_model_config(model):
     if state_t == 9 and min_conditional_frames == 4:
         # LIBERO setup
         return (1, 3, 5, 7)
+    elif state_t == 10 and min_conditional_frames == 5:
+        # LIBERO setup with VLM-maintained state adapted into a WAM memory frame
+        return (1, 4, 6, 8)
     elif state_t == 11 and min_conditional_frames == 5:
         # RoboCasa/ALOHA setup
         return (1, 4, 6, 9)
@@ -101,6 +110,46 @@ def get_latent_indices_from_model_config(model):
         raise ValueError(
             f"Unknown model config! state_t={state_t}, min_num_conditional_frames={min_conditional_frames}."
         )
+
+
+def get_decode_indices_to_replace(cfg, model) -> List[int]:
+    """Return non-image latent slots to restore before VAE image decoding."""
+    if cfg.suite == "libero":
+        if model.config.state_t == 10 and model.config.min_num_conditional_frames == 5:
+            # Memory layout:
+            # 0 blank, 1 curr proprio, 2 memory, 3 curr wrist, 4 curr primary,
+            # 5 action, 6 future proprio, 7 future wrist, 8 future primary, 9 value.
+            return [0, 1, 2, 5, 6]
+        return [0, 1, 4, 5]
+    if cfg.suite == "robocasa":
+        return [0, 1, 5, 6]
+    if cfg.suite == "aloha":
+        return [0, 1, 5, 6]
+    raise ValueError(f"Eval suite not implemented yet: {cfg.suite}")
+
+
+def get_future_to_current_state_latent_pairs(model) -> List[Tuple[int, int]]:
+    """Map future-state latent slots back to current-state slots for AR search.
+
+    The memory-frame LIBERO layout intentionally has no future memory slot. Its
+    M_t must be regenerated from the external persistent state, so multi-step
+    search cannot fabricate a next memory frame by slicing future latents.
+    """
+    state_t = model.config.state_t
+    min_conditional_frames = model.config.min_num_conditional_frames
+    if state_t == 9 and min_conditional_frames == 4:
+        return [(1, 5), (2, 6), (3, 7)]
+    if state_t == 10 and min_conditional_frames == 5:
+        raise NotImplementedError(
+            "search_depth > 1 is not supported for LIBERO memory-frame config. "
+            "The next memory frame must be regenerated from VLM-maintained P_t, "
+            "not copied from future-state latents."
+        )
+    if state_t == 11 and min_conditional_frames == 5:
+        return [(1, 6), (2, 7), (3, 8), (4, 9)]
+    raise ValueError(
+        f"Unknown model config! state_t={state_t}, min_num_conditional_frames={min_conditional_frames}."
+    )
 
 
 def is_hf_checkpoint_path(checkpoint_path: str) -> bool:
@@ -410,6 +459,28 @@ def get_t5_embedding_from_cache(task_label: str) -> torch.Tensor:
     return text_embedding
 
 
+def _adapter_state_dim_from_model(model: torch.nn.Module) -> int | None:
+    """Return expected adapter-state dimension if the WAM consumes adapter_state."""
+
+    config = getattr(model, "config", None)
+    if bool(getattr(config, "adapter_state_conditioning_enabled", False)):
+        return int(getattr(config, "adapter_state_dim", 36))
+    adapter = getattr(getattr(model, "net", None), "adapter_state_prefix", None)
+    if adapter is not None and getattr(adapter, "state_dim", None) is not None:
+        return int(adapter.state_dim)
+    conditioner = getattr(model, "conditioner", None)
+    embedders = getattr(conditioner, "embedders", {})
+    for embedder in embedders.values() if hasattr(embedders, "values") else []:
+        input_key = getattr(embedder, "input_key", None)
+        keys = [input_key] if isinstance(input_key, str) else list(input_key or [])
+        if "adapter_state" in keys:
+            state_dim = getattr(embedder, "state_dim", None)
+            if state_dim is None:
+                return None
+            return int(state_dim)
+    return None
+
+
 def save_t5_text_embeddings_cache():
     """
     Save the T5 text embeddings cache to disk with automatic backup.
@@ -664,13 +735,18 @@ def rescale_proprio(proprio, dataset_stats, non_negative_only=False, scale_multi
     arr = proprio
     curr_min = dataset_stats["proprio_min"]
     curr_max = dataset_stats["proprio_max"]
-    # First, scale to [-1,+1] or [0,+1]:
+    denom = curr_max - curr_min
+    valid_range = np.abs(denom) > 1e-8
+    unit_arr = np.zeros_like(arr, dtype=np.float32)
+    np.divide(arr - curr_min, denom, out=unit_arr, where=valid_range)
+    # First, scale to [-1,+1] or [0,+1]. Constant dimensions are mapped to 0
+    # to keep RoboMemArena padded/constant proprio channels finite.
     # - For [-1,+1]: x_new = 2 * ((x - curr_min) / (curr_max - curr_min)) - 1
     # - For [0,+1]: x_new = (x - curr_min) / (curr_max - curr_min)
     if not non_negative_only:  # [-1,+1]
-        rescaled_arr = 2 * ((arr - curr_min) / (curr_max - curr_min)) - 1
+        rescaled_arr = np.where(valid_range, 2 * unit_arr - 1, 0.0)
     else:  # [0,+1]
-        rescaled_arr = (arr - curr_min) / (curr_max - curr_min)
+        rescaled_arr = np.where(valid_range, unit_arr, 0.0)
     # Scale to [-scale_multiplier,+scale_multiplier] or [0,+scale_multiplier]
     rescaled_arr = scale_multiplier * rescaled_arr
     proprio = rescaled_arr
@@ -854,6 +930,10 @@ def get_action(
     dataset_stats: dict,
     obs: Dict[str, Any],
     task_label_or_embedding: Any,
+    memory_frame: Any = None,
+    adapter_state: Any = None,
+    adapter_state_tokens: Any = None,
+    adapter_state_token_mask: Any = None,
     seed: int = 1,
     randomize_seed: bool = False,
     num_denoising_steps_action: int = 5,
@@ -870,6 +950,10 @@ def get_action(
         dataset_stats (dict): Dataset statistics needed for rescaling formula
         obs (Dict[str, Any]): Observation dictionary
         task_label_or_embedding (Any): Text description of the task or T5 embedding of the task
+        memory_frame (Any): Optional WAM-facing memory frame M_t from the VLM-maintained persistent state
+        adapter_state (Any): Optional StateAdapter output S_t injected through WAM cross-attention
+        adapter_state_tokens (Any): Optional typed/belief state tokens with shape [N, F].
+        adapter_state_token_mask (Any): Optional valid-token mask with shape [N].
         seed (int): Seed for sampling from the model
         randomize_seed (bool): Whether to randomize the seed for sampling actions in each query (still depends on base seed)
         num_denoising_steps_action (int): Number of denoising steps to use for action prediction
@@ -955,6 +1039,17 @@ def get_action(
             current_proprio_latent_idx = current_sequence_idx
             current_sequence_idx += 1
 
+        # Add optional WAM memory frame. This is not authoritative state; it is
+        # the StateAdapter output M_t injected as a latent conditioning frame.
+        memory_frame_latent_idx = -1
+        if memory_frame is not None:
+            blank_image_duplicated_for_memory = duplicate_array(
+                blank_image.copy(), total_num_copies=COSMOS_TEMPORAL_COMPRESSION_FACTOR
+            )
+            image_sequence.append(blank_image_duplicated_for_memory)
+            memory_frame_latent_idx = current_sequence_idx
+            current_sequence_idx += 1
+
         # Add current wrist image(s)
         wrist_image, wrist_image2 = None, None
         if cfg.use_wrist_image:
@@ -1029,6 +1124,26 @@ def get_action(
         value_latent_idx = current_sequence_idx
         current_sequence_idx += 1
 
+        expected_state_t = getattr(model.config, "state_t", None)
+        if expected_state_t is not None and int(expected_state_t) != current_sequence_idx:
+            raise ValueError(
+                "Model state_t does not match constructed LIBERO sequence length: "
+                f"state_t={expected_state_t}, sequence_len={current_sequence_idx}, "
+                f"memory_frame_present={memory_frame is not None}. Use the memory-frame config "
+                "when passing memory_frame."
+            )
+        expected_conditional_frames = getattr(model.config, "min_num_conditional_frames", None)
+        if (
+            memory_frame is not None
+            and expected_conditional_frames is not None
+            and int(expected_conditional_frames) <= memory_frame_latent_idx
+        ):
+            raise ValueError(
+                "Model conditional frame count does not include the memory frame: "
+                f"min_num_conditional_frames={expected_conditional_frames}, "
+                f"memory_frame_latent_idx={memory_frame_latent_idx}."
+            )
+
         # Prepare input data batch, which is needed for sampling
         # We follow the logic in cosmos_policy._src.predict2.inference.video2world.py > _get_data_batch_input
         raw_image_sequence = np.concatenate(image_sequence, axis=0)
@@ -1041,6 +1156,58 @@ def get_action(
             proprio_tensor = (
                 torch.from_numpy(proprio).reshape(batch_size, -1).to(dtype=torch.bfloat16).cuda()
             )  # (B, proprio_dim)
+        if memory_frame is not None:
+            memory_frame_array = np.asarray(memory_frame, dtype=np.float32).reshape(1, -1)
+            memory_frame_array = np.tile(memory_frame_array, (batch_size, 1))
+            memory_frame_tensor = torch.from_numpy(memory_frame_array).to(dtype=torch.bfloat16).cuda()
+        else:
+            memory_frame_tensor = None
+
+        adapter_state_tensor = None
+        state_dim = _adapter_state_dim_from_model(model)
+        if adapter_state is None and state_dim is not None:
+            if os.environ.get("COSMOS_REQUIRE_ADAPTER_STATE", "false").lower() == "true":
+                raise ValueError(
+                    "This model is configured for adapter_state conditioning but get_action() received "
+                    "adapter_state=None. Pass StateAdapter(P_t).vector as adapter_state, or unset "
+                    "COSMOS_REQUIRE_ADAPTER_STATE for explicit no-state ablations."
+                )
+            adapter_state_array = np.zeros((batch_size, state_dim), dtype=np.float32)
+            adapter_state_tensor = torch.from_numpy(adapter_state_array).to(dtype=torch.bfloat16).cuda()
+        elif adapter_state is not None:
+            adapter_state_array = np.asarray(adapter_state, dtype=np.float32).reshape(1, -1)
+            if state_dim is not None and adapter_state_array.shape[-1] != state_dim:
+                raise ValueError(
+                    f"adapter_state dim mismatch: model expects {state_dim}, got {adapter_state_array.shape[-1]}"
+                )
+            adapter_state_array = np.tile(adapter_state_array, (batch_size, 1))
+            adapter_state_tensor = torch.from_numpy(adapter_state_array).to(dtype=torch.bfloat16).cuda()
+
+        adapter_state_tokens_tensor = None
+        adapter_state_token_mask_tensor = None
+        if adapter_state_tokens is not None:
+            adapter_state_tokens_array = np.asarray(adapter_state_tokens, dtype=np.float32)
+            if adapter_state_tokens_array.ndim != 2:
+                raise ValueError(
+                    "adapter_state_tokens must have shape [N, F], "
+                    f"got {adapter_state_tokens_array.shape}"
+                )
+            adapter_state_tokens_array = np.tile(adapter_state_tokens_array[None, ...], (batch_size, 1, 1))
+            adapter_state_tokens_tensor = torch.from_numpy(adapter_state_tokens_array).to(dtype=torch.bfloat16).cuda()
+            if adapter_state_token_mask is None:
+                adapter_state_token_mask_array = (
+                    np.linalg.norm(np.asarray(adapter_state_tokens, dtype=np.float32), axis=1) > 0
+                ).astype(np.float32)
+            else:
+                adapter_state_token_mask_array = np.asarray(adapter_state_token_mask, dtype=np.float32).reshape(-1)
+            if adapter_state_token_mask_array.shape[0] != adapter_state_tokens_array.shape[1]:
+                raise ValueError(
+                    "adapter_state_token_mask length must match adapter_state_tokens N, "
+                    f"got mask={adapter_state_token_mask_array.shape[0]} tokens={adapter_state_tokens_array.shape[1]}"
+                )
+            adapter_state_token_mask_array = np.tile(adapter_state_token_mask_array[None, ...], (batch_size, 1))
+            adapter_state_token_mask_tensor = torch.from_numpy(adapter_state_token_mask_array).to(dtype=torch.bfloat16).cuda()
+
         data_batch = {
             "dataset_name": "video_data",
             "video": raw_image_sequence,  # (B, C, T, H, W)
@@ -1053,10 +1220,19 @@ def get_action(
             ).cuda(),  # Padding mask (assume no padding here)
             "num_conditional_frames": model.config.min_num_conditional_frames,  # Number of latent frames used as conditioning
             "proprio": proprio_tensor if cfg.use_proprio else None,
+            "memory_frame": memory_frame_tensor,
+            "adapter_state": adapter_state_tensor,
+            "adapter_state_tokens": adapter_state_tokens_tensor,
+            "adapter_state_token_mask": adapter_state_token_mask_tensor,
             # Specify the indices of various elements in the latent diffusion sequence
             "current_proprio_latent_idx": (
                 torch.tensor([current_proprio_latent_idx] * batch_size, dtype=torch.int64).cuda()
                 if cfg.use_proprio
+                else torch.tensor([-1] * batch_size, dtype=torch.int64).cuda()
+            ),
+            "memory_frame_latent_idx": (
+                torch.tensor([memory_frame_latent_idx] * batch_size, dtype=torch.int64).cuda()
+                if memory_frame is not None
                 else torch.tensor([-1] * batch_size, dtype=torch.int64).cuda()
             ),
             "current_wrist_image_latent_idx": (
@@ -1141,29 +1317,7 @@ def get_action(
         # extract future state and value predictions from the generated sample now
         if generate_future_state_and_value_in_parallel:
             # Get indices in the generated sample to replace with the original (pre-injection) latent frames so that VAE decoding produces correct images
-            if cfg.suite == "libero":
-                INDICES_TO_REPLACE = [
-                    0,
-                    1,
-                    4,
-                    5,
-                ]  # 0: blank, 1: curr proprio, 2: curr wrist img, 3: curr primary img, 4: action, 5: future proprio, 6: future wrist img, 7: future primary img, 8: value
-            elif cfg.suite == "robocasa":
-                INDICES_TO_REPLACE = [
-                    0,
-                    1,
-                    5,
-                    6,
-                ]  # 0: blank, 1: curr proprio, 2: curr wrist img, 3: curr primary img, 4: curr secondary img, 5: action, 6: future proprio, 7: future wrist img, 8: future primary img, 9: future secondary img, 10: value
-            elif cfg.suite == "aloha":
-                INDICES_TO_REPLACE = [
-                    0,
-                    1,
-                    5,
-                    6,
-                ]  # 0: blank, 1: curr proprio, 2: curr left wrist img, 3: curr right wrist img, 4: curr primary img, 5: action, 6: future proprio, 7: future left wrist img, 8: future right wrist img, 9: future primary img, 10: value
-            else:
-                raise ValueError(f"Eval suite not implemented yet: {cfg.suite}")
+            INDICES_TO_REPLACE = get_decode_indices_to_replace(cfg, model)
             future_image_predictions = get_future_images_from_generated_samples(
                 model,
                 generated_latent_with_action.clone(),
@@ -1182,6 +1336,12 @@ def get_action(
             # Unnormalize value predictions from [-1, +1] to [0, 1], and clip to [0, 1]
             value_prediction = (value_prediction + 1) / 2
             value_prediction = torch.clamp(value_prediction, min=0, max=1)
+
+        slot_success_probability = memory_slot_success_probability_from_latents(
+            model,
+            generated_latent_with_action,
+            data_batch,
+        )
 
         # Return full batch of samples, or just 1 sample if batch_size == 1
         if batch_size > 1:
@@ -1202,6 +1362,8 @@ def get_action(
                 for i in range(batch_size):
                     value_predictions_list.append(value_prediction[i].item())
                 value_prediction = value_predictions_list
+            if slot_success_probability is not None:
+                slot_success_probability = [slot_success_probability[i].item() for i in range(batch_size)]
         else:
             # Single sample case
             actions = actions[0]
@@ -1209,6 +1371,8 @@ def get_action(
             if generate_future_state_and_value_in_parallel:
                 future_image_predictions = {k: v[0] for k, v in future_image_predictions.items() if v is not None}
                 value_prediction = value_prediction[0].item()
+            if slot_success_probability is not None:
+                slot_success_probability = slot_success_probability[0].item()
 
         # Gather all results into a single return dict
         return_dict = dict(
@@ -1232,6 +1396,8 @@ def get_action(
         if generate_future_state_and_value_in_parallel:
             return_dict["future_image_predictions"] = future_image_predictions
             return_dict["value_prediction"] = value_prediction
+        if slot_success_probability is not None:
+            return_dict["slot_success_probability"] = slot_success_probability
 
     return return_dict
 
@@ -1288,29 +1454,7 @@ def get_future_state_prediction(
 
     with torch.inference_mode():
         # Get indices in the generated sample to replace with the original (pre-injection) latent frames so that VAE decoding produces correct images
-        if cfg.suite == "libero":
-            INDICES_TO_REPLACE = [
-                0,
-                1,
-                4,
-                5,
-            ]  # 0: blank, 1: curr proprio, 2: curr wrist img, 3: curr primary img, 4: action, 5: future proprio, 6: future wrist img, 7: future primary img, 8: value
-        elif cfg.suite == "robocasa":
-            INDICES_TO_REPLACE = [
-                0,
-                1,
-                5,
-                6,
-            ]  # 0: blank, 1: curr proprio, 2: curr wrist img, 3: curr primary img, 4: curr secondary img, 5: action, 6: future proprio, 7: future wrist img, 8: future primary img, 9: future secondary img, 10: value
-        elif cfg.suite == "aloha":
-            INDICES_TO_REPLACE = [
-                0,
-                1,
-                5,
-                6,
-            ]  # 0: blank, 1: curr proprio, 2: curr left wrist img, 3: curr right wrist img, 4: curr primary img, 5: action, 6: future proprio, 7: future left wrist img, 8: future right wrist img, 9: future primary img, 10: value
-        else:
-            raise ValueError(f"Eval suite not implemented yet: {cfg.suite}")
+        INDICES_TO_REPLACE = get_decode_indices_to_replace(cfg, model)
 
         # Generate future state prediction conditioned on action
         data_batch["num_conditional_frames"] = (
@@ -2012,21 +2156,16 @@ def persistent_parallel_worker(gpu_id, cfg, dataset_stats, task_queue, result_qu
                 # If using search depth > 1, iteratively query model to get next action, future state, and value predictions
                 if cfg.search_depth > 1:
                     assert not cfg.ar_qvalue_prediction, "Search depth > 1 not supported for Q(s, a) value prediction!"
-                    # Get latent indices from model config
-                    (
-                        curr_state_start,
-                        curr_state_end,
-                        future_state_start,
-                        future_state_end,
-                    ) = get_latent_indices_from_model_config(model)
+                    future_to_current_pairs = get_future_to_current_state_latent_pairs(model)
                     for depth in range(2, cfg.search_depth + 1):
                         for future_state_latent in future_state_return_dict["future_state_samples_list"]:
                             next_generated_latent_with_future_state = future_state_latent.clone()
                             # Rearrange latent frames such that predicted future state replaces current state in the sequence
                             rearranged_next_latent_with_future_state = next_generated_latent_with_future_state.clone()
-                            rearranged_next_latent_with_future_state[:, :, curr_state_start : curr_state_end + 1] = (
-                                next_generated_latent_with_future_state[:, :, future_state_start : future_state_end + 1]
-                            )
+                            for current_idx, future_idx in future_to_current_pairs:
+                                rearranged_next_latent_with_future_state[:, :, current_idx] = (
+                                    next_generated_latent_with_future_state[:, :, future_idx]
+                                )
                             ################################
                             # Predict next action
                             ################################

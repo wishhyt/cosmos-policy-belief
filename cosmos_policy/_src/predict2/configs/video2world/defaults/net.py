@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import os
 
 from hydra.core.config_store import ConfigStore
 
@@ -92,6 +93,18 @@ COSMOS_V1_14B_NET_MININET.num_heads = 40
 COSMOS_V1_14B_NET_MININET.num_blocks = 36
 COSMOS_V1_14B_NET_MININET.extra_per_block_abs_pos_emb = False
 COSMOS_V1_14B_NET_MININET.rope_t_extrapolation_ratio = 1.0
+
+_belief_crossattn_enabled = os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ENABLED", "false").lower() == "true"
+_belief_crossattn_dim = int(os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_DIM", "2048"))
+_belief_crossattn_gate_init = float(os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_GATE_INIT", "1.0"))
+_belief_crossattn_zero_init_output = (
+    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ZERO_INIT_OUTPUT", "true").lower() == "true"
+)
+for _net in (COSMOS_V1_2B_NET_MININET, COSMOS_V1_7B_NET_MININET, COSMOS_V1_14B_NET_MININET):
+    _net.belief_crossattn_enabled = _belief_crossattn_enabled
+    _net.belief_crossattn_dim = _belief_crossattn_dim
+    _net.belief_crossattn_gate_init = _belief_crossattn_gate_init
+    _net.belief_crossattn_zero_init_output = _belief_crossattn_zero_init_output
 
 mini_net = copy.deepcopy(COSMOS_V1_7B_NET_MININET)
 mini_net.model_channels = 1024

@@ -39,6 +39,8 @@ class MinimalV1LVGDiT(MiniTrainDIT):
         data_type: Optional[DataType] = DataType.VIDEO,
         intermediate_feature_ids: Optional[List[int]] = None,
         img_context_emb: Optional[torch.Tensor] = None,
+        belief_adaln_lora: Optional[torch.Tensor] = None,
+        belief_crossattn_emb: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor | List[torch.Tensor] | Tuple[torch.Tensor, List[torch.Tensor]]:
         del kwargs
@@ -59,4 +61,6 @@ class MinimalV1LVGDiT(MiniTrainDIT):
             data_type=data_type,
             intermediate_feature_ids=intermediate_feature_ids,
             img_context_emb=img_context_emb,
+            belief_adaln_lora=belief_adaln_lora,
+            belief_crossattn_emb=belief_crossattn_emb,
         )

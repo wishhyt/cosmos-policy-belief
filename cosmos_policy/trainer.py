@@ -21,13 +21,16 @@ This trainer extends the base ImaginaireTrainer to add:
 """
 
 import signal
+import os
 
 import torch
 import torch.utils.data
+from torch.distributed._tensor.api import DTensor
 
 from cosmos_policy._src.imaginaire.model import ImaginaireModel
 from cosmos_policy._src.imaginaire.trainer import ImaginaireTrainer
 from cosmos_policy._src.imaginaire.utils import distributed, log, misc
+from cosmos_policy._src.imaginaire.utils.fsdp_helper import hsdp_device_mesh
 from cosmos_policy._src.imaginaire.utils.profiling import maybe_enable_memory_snapshot, maybe_enable_profiling
 
 
@@ -42,6 +45,87 @@ class CosmosPolicyTrainer(ImaginaireTrainer):
 
     def __init__(self, config):
         super().__init__(config)
+
+    @staticmethod
+    def _load_pt_state_dict(path: str) -> dict:
+        try:
+            state_dict = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        except TypeError:
+            state_dict = torch.load(path, map_location="cpu")
+        if isinstance(state_dict, dict) and "model" in state_dict:
+            state_dict = state_dict["model"]
+        elif isinstance(state_dict, dict) and "state_dict" in state_dict:
+            state_dict = state_dict["state_dict"]
+        if not isinstance(state_dict, dict):
+            raise TypeError(f"Expected a state_dict-like checkpoint at {path}, got {type(state_dict)}")
+        return state_dict
+
+    @staticmethod
+    def _model_has_dtensor_params(model: torch.nn.Module) -> bool:
+        return any(isinstance(param, DTensor) for param in model.parameters())
+
+    @staticmethod
+    def _ema_params_and_buffers_to_ignore(model: torch.nn.Module) -> set[str]:
+        ignored: set[str] = set()
+        if hasattr(model, "net_ema") and model.net_ema is not None:
+            for param_name, _ in model.net_ema.named_parameters():
+                ignored.add(f"net_ema.{param_name}")
+            for buffer_name, _ in model.net_ema.named_buffers():
+                ignored.add(f"net_ema.{buffer_name}")
+        return ignored
+
+    @staticmethod
+    def _copy_net_to_ema(model: torch.nn.Module) -> None:
+        if not hasattr(model, "net") or not hasattr(model, "net_ema") or model.net_ema is None:
+            return
+        if hasattr(model, "net_ema_worker") and hasattr(model.net_ema_worker, "copy_to"):
+            model.net_ema_worker.copy_to(src_model=model.net, tgt_model=model.net_ema)
+        else:
+            model.net_ema.load_state_dict(model.net.state_dict(), strict=False)
+
+    def _load_local_pt_model_weights_for_finetune(self, model: ImaginaireModel, checkpoint_load_path: str) -> None:
+        if self._model_has_dtensor_params(model):
+            raise RuntimeError(
+                "Cannot directly load a consolidated .pt checkpoint into an already-FSDP-sharded DTensor model. "
+                "Use cosmos_policy.scripts.train so FSDP is deferred until after .pt loading, or set "
+                "COSMOS_DEFER_FSDP_FOR_PT_LOAD=true."
+            )
+
+        load_result = None
+        if distributed.is_rank0():
+            log.info(f"Loading local .pt model weights for finetune: {checkpoint_load_path}")
+            state_dict = self._load_pt_state_dict(checkpoint_load_path)
+            load_result = model.load_state_dict(state_dict, strict=False)
+            if load_result is not None:
+                missing = [key for key in load_result.missing_keys if not key.startswith("net_ema.")]
+                unexpected = list(load_result.unexpected_keys)
+                if missing:
+                    log.warning(f"Missing checkpoint keys after .pt load: {missing[:20]}... (showing first 20)")
+                if unexpected:
+                    log.warning(f"Unexpected checkpoint keys after .pt load: {unexpected[:20]}... (showing first 20)")
+            del state_dict
+            torch.cuda.empty_cache()
+
+        ignored_ema = self._ema_params_and_buffers_to_ignore(model)
+        distributed.sync_model_states(model, src=0, params_and_buffers_to_ignore=ignored_ema)
+        self._copy_net_to_ema(model)
+        del load_result
+
+    def _maybe_apply_deferred_fsdp(self, model: ImaginaireModel) -> ImaginaireModel:
+        deferred_shard_size = int(os.environ.get("COSMOS_DEFER_FSDP_SHARD_SIZE", "0") or 0)
+        if self.config.trainer.distributed_parallelism != "fsdp" or deferred_shard_size <= 1:
+            return model
+        if not hasattr(model, "apply_fsdp") or not callable(model.apply_fsdp):
+            raise AttributeError(
+                "Model does not implement apply_fsdp(); cannot defer FSDP after consolidated .pt loading."
+            )
+        log.info(f"Applying deferred FSDP after .pt load with fsdp_shard_size={deferred_shard_size}.")
+        object.__setattr__(model.config, "fsdp_shard_size", deferred_shard_size)
+        object.__setattr__(self.config.model.config, "fsdp_shard_size", deferred_shard_size)
+        fsdp_device_mesh = hsdp_device_mesh(sharding_group_size=deferred_shard_size)
+        model.fsdp_device_mesh = fsdp_device_mesh
+        model.apply_fsdp(fsdp_device_mesh)
+        return model
 
     def train(
         self,
@@ -60,13 +144,21 @@ class CosmosPolicyTrainer(ImaginaireTrainer):
         model = model.to("cuda", memory_format=self.config.trainer.memory_format)  # type: ignore
         model.on_train_start(self.config.trainer.memory_format)
 
+        checkpoint_load_path = str(self.config.checkpoint.load_path or "")
+        local_pt_finetune = checkpoint_load_path.endswith(".pt") and not self.config.checkpoint.load_training_state
+        iteration = 0
+        if local_pt_finetune:
+            self._load_local_pt_model_weights_for_finetune(model, checkpoint_load_path)
+            model = self._maybe_apply_deferred_fsdp(model)
+
         # Initialize the optimizer, scheduler, and grad_scaler.
         self.callbacks.on_optimizer_init_start()
         optimizer, scheduler = model.init_optimizer_scheduler(self.config.optimizer, self.config.scheduler)
         grad_scaler = torch.amp.GradScaler("cuda", **self.config.trainer.grad_scaler_args)
         self.callbacks.on_optimizer_init_end()
         # Load the model checkpoint and get the starting iteration number.
-        iteration = self.checkpointer.load(model, optimizer, scheduler, grad_scaler)
+        if not local_pt_finetune:
+            iteration = self.checkpointer.load(model, optimizer, scheduler, grad_scaler)
         grad_accum_iter = 0
         log.critical(f"Distributed parallelism mode: {self.config.trainer.distributed_parallelism}")
         if self.config.trainer.distributed_parallelism == "ddp":
@@ -155,7 +247,10 @@ class CosmosPolicyTrainer(ImaginaireTrainer):
                 if _end_training:
                     break
         log.success("Done with training.")
-        if iteration % self.config.checkpoint.save_iter != 0:
+        skip_final_checkpoint = os.environ.get("COSMOS_SKIP_FINAL_CHECKPOINT", "false").lower() == "true"
+        if skip_final_checkpoint:
+            log.info("Skipping final checkpoint because COSMOS_SKIP_FINAL_CHECKPOINT=true.")
+        elif iteration % self.config.checkpoint.save_iter != 0:
             self.checkpointer.save(model, optimizer, scheduler, grad_scaler, iteration=iteration)
         self.callbacks.on_train_end(model, iteration=iteration)
         self.checkpointer.finalize()

@@ -36,6 +36,7 @@ from cosmos_policy._src.predict2.conditioner import DataType
 from cosmos_policy._src.predict2.models.video2world_model import NUM_CONDITIONAL_FRAMES_KEY, ConditioningStrategy
 from cosmos_policy.conditioner import Text2WorldCondition
 from cosmos_policy.config.conditioner.video2world_conditioner import Video2WorldCondition
+from cosmos_policy.models.memory_frame_injection import replace_latent_with_memory_frame
 from cosmos_policy.models.policy_text2world_model import (
     CosmosPolicyDiffusionModel,
     CosmosPolicyModelConfig,
@@ -189,6 +190,22 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
                         ),
                         condition.condition_video_input_mask_B_C_T_H_W[
                             batch_indices, :, data_batch["current_proprio_latent_idx"], :, :
+                        ],
+                    )
+                # Mask out WAM memory frame if value prediction is configured
+                # to depend only on future state.
+                if "memory_frame_latent_idx" in data_batch and torch.all(data_batch["memory_frame_latent_idx"] != -1):
+                    condition.condition_video_input_mask_B_C_T_H_W[
+                        batch_indices, :, data_batch["memory_frame_latent_idx"], :, :
+                    ] = torch.where(
+                        value_function_sample_mask[:, :, 0, :, :].bool(),
+                        torch.zeros_like(
+                            condition.condition_video_input_mask_B_C_T_H_W[
+                                batch_indices, :, data_batch["memory_frame_latent_idx"], :, :
+                            ]
+                        ),
+                        condition.condition_video_input_mask_B_C_T_H_W[
+                            batch_indices, :, data_batch["memory_frame_latent_idx"], :, :
                         ],
                     )
                 # Mask out current wrist image frame
@@ -367,6 +384,16 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
                 data_batch["proprio"],
                 proprio_indices=data_batch["current_proprio_latent_idx"],
             )
+        if (
+            "memory_frame" in data_batch
+            and "memory_frame_latent_idx" in data_batch
+            and torch.all(data_batch["memory_frame_latent_idx"] != -1)
+        ):
+            condition.gt_frames = replace_latent_with_memory_frame(
+                condition.gt_frames,
+                data_batch["memory_frame"],
+                memory_frame_indices=data_batch["memory_frame_latent_idx"],
+            )
         if "future_proprio" in data_batch and torch.all(
             data_batch["future_proprio_latent_idx"] != -1
         ):  # -1 indicates proprio is not used
@@ -439,17 +466,30 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
             )
 
         # forward pass through the network
+        timesteps_B_T = c_noise_B_1_T_1_1.squeeze(dim=[1, 3, 4]).to(
+            **{
+                **self.tensor_kwargs,
+                "dtype": torch.float32 if self.config.use_wan_fp32_strategy else self.tensor_kwargs["dtype"],
+            },
+        )
+        condition_kwargs = self._net_condition_kwargs_without_belief_sources(condition)
+        condition_kwargs["belief_adaln_lora"] = self._belief_adaln_lora_from_condition(
+            condition,
+            timesteps_B_T,
+            dtype=timesteps_B_T.dtype,
+            device=net_state_in_B_C_T_H_W.device,
+        )
+        condition_kwargs["belief_crossattn_emb"] = self._belief_crossattn_emb_from_condition(
+            condition,
+            dtype=timesteps_B_T.dtype,
+            device=net_state_in_B_C_T_H_W.device,
+        )
         net_output_B_C_T_H_W = self.net(
             x_B_C_T_H_W=net_state_in_B_C_T_H_W.to(
                 **self.tensor_kwargs
             ),  # Eq. 7 of https://arxiv.org/pdf/2206.00364.pdf
-            timesteps_B_T=c_noise_B_1_T_1_1.squeeze(dim=[1, 3, 4]).to(
-                **{
-                    **self.tensor_kwargs,
-                    "dtype": torch.float32 if self.config.use_wan_fp32_strategy else self.tensor_kwargs["dtype"],
-                },
-            ),  # Eq. 7 of https://arxiv.org/pdf/2206.00364.pdf
-            **condition.to_dict(),
+            timesteps_B_T=timesteps_B_T,  # Eq. 7 of https://arxiv.org/pdf/2206.00364.pdf
+            **condition_kwargs,
         ).float()
 
         x0_pred_B_C_T_H_W = c_skip_B_1_T_1_1 * xt_B_C_T_H_W + c_out_B_1_T_1_1 * net_output_B_C_T_H_W
@@ -610,8 +650,10 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
 
         is_image_batch = self.is_image_batch(data_batch)
         condition = condition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
+        condition = self._apply_adapter_state_to_condition(condition, data_batch)
         if uncondition is not None:
             uncondition = uncondition.edit_data_type(DataType.IMAGE if is_image_batch else DataType.VIDEO)
+            uncondition = self._apply_adapter_state_to_condition(uncondition, data_batch)
         if skip_vae_encoding:
             assert previous_generated_latent is not None, (
                 "previous_generated_latent must be provided if skip_vae_encoding is True!"
@@ -662,6 +704,21 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
             )
 
         if (
+            "memory_frame" in data_batch
+            and "memory_frame_latent_idx" in data_batch
+            and torch.all(data_batch["memory_frame_latent_idx"] != -1)
+        ):
+            memory_frame = data_batch["memory_frame"]
+            memory_frame_latent_idx = data_batch["memory_frame_latent_idx"]
+            batch_indices = torch.arange(B, device=memory_frame.device)
+            condition.condition_video_input_mask_B_C_T_H_W[batch_indices, :, memory_frame_latent_idx, :, :] = 1
+            condition.gt_frames = replace_latent_with_memory_frame(
+                condition.gt_frames,
+                memory_frame,
+                memory_frame_indices=memory_frame_latent_idx,
+            )
+
+        if (
             "mask_current_state_action_for_value_prediction" in data_batch
             and data_batch["mask_current_state_action_for_value_prediction"]
         ):
@@ -670,6 +727,11 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
             if torch.all(data_batch["current_proprio_latent_idx"] != -1):  # -1 indicates proprio is not used
                 condition.condition_video_input_mask_B_C_T_H_W[
                     batch_indices, :, data_batch["current_proprio_latent_idx"], :, :
+                ] = 0
+            # Mask out memory frame
+            if "memory_frame_latent_idx" in data_batch and torch.all(data_batch["memory_frame_latent_idx"] != -1):
+                condition.condition_video_input_mask_B_C_T_H_W[
+                    batch_indices, :, data_batch["memory_frame_latent_idx"], :, :
                 ] = 0
             # Mask out current wrist image frame
             if torch.all(data_batch["current_wrist_image_latent_idx"] != -1):  # -1 indicates wrist image is not used

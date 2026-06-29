@@ -109,6 +109,14 @@ class Text2WorldCondition(BaseCondition):
     data_type: DataType = DataType.VIDEO
     padding_mask: Optional[torch.Tensor] = None
     fps: Optional[torch.Tensor] = None
+    # Optional non-text belief/state side channel. Policy code consumes these
+    # before calling the DiT, so they are not treated as T5/cross-attention text.
+    belief_adaln_tokens: Optional[torch.Tensor] = None
+    belief_adaln_token_mask: Optional[torch.Tensor] = None
+    belief_adaln_lora: Optional[torch.Tensor] = None
+    belief_crossattn_tokens: Optional[torch.Tensor] = None
+    belief_crossattn_token_mask: Optional[torch.Tensor] = None
+    belief_crossattn_emb: Optional[torch.Tensor] = None
 
     def edit_data_type(self, data_type: DataType) -> Text2WorldCondition:
         """Edit the data type of the condition.

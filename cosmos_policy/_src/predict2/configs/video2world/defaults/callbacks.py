@@ -19,6 +19,7 @@ from hydra.core.config_store import ConfigStore
 
 from cosmos_policy._src.imaginaire.lazy_config import LazyCall as L
 from cosmos_policy._src.predict2.callbacks.every_n_draw_sample import EveryNDrawSample
+from cosmos_policy._src.predict2.callbacks.jsonl_metrics import JsonlMetricsCallback
 from cosmos_policy._src.predict2.configs.common.defaults.callbacks import (
     BASIC_CALLBACKS,
     SPEED_CALLBACKS,
@@ -26,6 +27,15 @@ from cosmos_policy._src.predict2.configs.common.defaults.callbacks import (
 )
 
 _basic_callback = copy.deepcopy(BASIC_CALLBACKS)
+THROUGHPUT_CALLBACKS = {
+    name: copy.deepcopy(BASIC_CALLBACKS[name])
+    for name in (
+        "grad_clip",
+        "low_prec",
+        "iter_speed",
+    )
+}
+THROUGHPUT_CALLBACKS["jsonl_metrics"] = L(JsonlMetricsCallback)(every_n="${trainer.logging_iter}")
 
 DEBUG_CALLBACKS = dict()
 LONG_RUNNING_CALLBACKS = dict()
@@ -48,6 +58,7 @@ VIZ_ONLINE_SAMPLING_CALLBACKS = dict(
 def register_callbacks():
     cs = ConfigStore.instance()
     cs.store(group="callbacks", package="trainer.callbacks", name="basic", node=_basic_callback)
+    cs.store(group="callbacks", package="trainer.callbacks", name="throughput", node=THROUGHPUT_CALLBACKS)
     cs.store(group="callbacks", package="trainer.callbacks", name="wandb", node=WANDB_CALLBACK)
     cs.store(group="callbacks", package="trainer.callbacks", name="debug", node=DEBUG_CALLBACKS)
     cs.store(

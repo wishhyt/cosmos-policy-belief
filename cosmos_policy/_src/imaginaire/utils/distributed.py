@@ -54,11 +54,12 @@ def init() -> int | None:
     # Set GPU affinity.
     pynvml.nvmlInit()
     local_rank = int(os.getenv("LOCAL_RANK", 0))
-    try:
-        device = Device(local_rank)
-        os.sched_setaffinity(0, device.get_cpu_affinity())
-    except pynvml.NVMLError as e:
-        log.warning(f"Failed to set device affinity: {e}")
+    if os.environ.get("COSMOS_DISABLE_CPU_AFFINITY", "false").lower() != "true":
+        try:
+            device = Device(local_rank)
+            os.sched_setaffinity(0, device.get_cpu_affinity())
+        except (pynvml.NVMLError, OSError) as e:
+            log.warning(f"Failed to set device affinity: {e}")
     # Set up NCCL communication.
     os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "0"
     os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"

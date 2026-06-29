@@ -1163,6 +1163,10 @@ class Block(nn.Module):
         backend: str = "transformer_engine",
         image_context_dim: Optional[int] = None,
         use_wan_fp32_strategy: bool = False,
+        belief_crossattn_enabled: bool = False,
+        belief_crossattn_dim: Optional[int] = None,
+        belief_crossattn_gate_init: float = 1.0,
+        belief_crossattn_zero_init_output: bool = True,
     ):
         super().__init__()
         self.x_dim = x_dim
@@ -1192,6 +1196,32 @@ class Block(nn.Module):
                 img_latent_dim=image_context_dim,
                 qkv_format="bshd",
                 backend=backend,
+            )
+
+        self.belief_crossattn_enabled = (
+            belief_crossattn_enabled
+            if isinstance(belief_crossattn_enabled, bool)
+            else str(belief_crossattn_enabled).lower() == "true"
+        )
+        self.belief_crossattn_gate_init = float(belief_crossattn_gate_init)
+        self.belief_crossattn_zero_init_output = (
+            belief_crossattn_zero_init_output
+            if isinstance(belief_crossattn_zero_init_output, bool)
+            else str(belief_crossattn_zero_init_output).lower() == "true"
+        )
+        if self.belief_crossattn_enabled:
+            belief_crossattn_dim = x_dim if belief_crossattn_dim is None else int(belief_crossattn_dim)
+            self.layer_norm_belief_attn = nn.LayerNorm(x_dim, elementwise_affine=False, eps=1e-6)
+            self.belief_cross_attn = Attention(
+                x_dim,
+                belief_crossattn_dim,
+                num_heads,
+                x_dim // num_heads,
+                qkv_format="bshd",
+                backend=backend,
+            )
+            self.belief_cross_gate = nn.Parameter(
+                torch.full((1,), self.belief_crossattn_gate_init, dtype=torch.float32)
             )
 
         self.layer_norm_mlp = nn.LayerNorm(x_dim, elementwise_affine=False, eps=1e-6)
@@ -1234,6 +1264,10 @@ class Block(nn.Module):
     def reset_parameters(self) -> None:
         self.layer_norm_self_attn.reset_parameters()
         self.layer_norm_cross_attn.reset_parameters()
+        if self.belief_crossattn_enabled:
+            self.layer_norm_belief_attn.reset_parameters()
+            with torch.no_grad():
+                self.belief_cross_gate.fill_(self.belief_crossattn_gate_init)
         self.layer_norm_mlp.reset_parameters()
 
         if self.use_adaln_lora:
@@ -1253,6 +1287,10 @@ class Block(nn.Module):
         self.reset_parameters()
         self.self_attn.init_weights()
         self.cross_attn.init_weights()
+        if self.belief_crossattn_enabled:
+            self.belief_cross_attn.init_weights()
+            if self.belief_crossattn_zero_init_output:
+                torch.nn.init.zeros_(self.belief_cross_attn.output_proj.weight)
         self.mlp.init_weights()
 
     def forward(
@@ -1262,6 +1300,7 @@ class Block(nn.Module):
         crossattn_emb: torch.Tensor,
         rope_emb_L_1_1_D: Optional[torch.Tensor] = None,
         adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
+        belief_crossattn_emb: Optional[torch.Tensor] = None,
         extra_per_block_pos_emb: Optional[torch.Tensor] = None,
         kv_cache_cfg: Optional[KVCacheConfig] = None,
     ) -> torch.Tensor:
@@ -1371,6 +1410,28 @@ class Block(nn.Module):
             gate_cross_attn_B_T_1_1_D,
         )
         x_B_T_H_W_D = result_B_T_H_W_D * gate_cross_attn_B_T_1_1_D + x_B_T_H_W_D
+
+        if self.belief_crossattn_enabled and belief_crossattn_emb is not None:
+            normalized_belief_x_B_T_H_W_D = _fn(
+                x_B_T_H_W_D,
+                self.layer_norm_belief_attn,
+                scale_cross_attn_B_T_1_1_D,
+                shift_cross_attn_B_T_1_1_D,
+            )
+            belief_result_B_T_H_W_D = rearrange(
+                self.belief_cross_attn(
+                    rearrange(normalized_belief_x_B_T_H_W_D, "b t h w d -> b (t h w) d"),
+                    belief_crossattn_emb,
+                    rope_emb=rope_emb_L_1_1_D,
+                ),
+                "b (t h w) d -> b t h w d",
+                t=T,
+                h=H,
+                w=W,
+            )
+            x_B_T_H_W_D = x_B_T_H_W_D + self.belief_cross_gate.to(
+                dtype=x_B_T_H_W_D.dtype
+            ) * belief_result_B_T_H_W_D
 
         normalized_x_B_T_H_W_D = _fn(
             x_B_T_H_W_D,
@@ -1486,6 +1547,10 @@ class MiniTrainDIT(WeightTrainingStat):
         natten_parameters: Union[dict, list] = None,
         # if True, will closely match wan's strategy to use fp32 in certain layers/operations
         use_wan_fp32_strategy: bool = False,
+        belief_crossattn_enabled: bool = False,
+        belief_crossattn_dim: Optional[int] = None,
+        belief_crossattn_gate_init: float = 1.0,
+        belief_crossattn_zero_init_output: bool = True,
     ) -> None:
         super().__init__()
         self.max_img_h = max_img_h
@@ -1515,6 +1580,18 @@ class MiniTrainDIT(WeightTrainingStat):
         self.extra_t_extrapolation_ratio = extra_t_extrapolation_ratio
         self.rope_enable_fps_modulation = rope_enable_fps_modulation
         self.extra_image_context_dim = extra_image_context_dim
+        self.belief_crossattn_enabled = (
+            belief_crossattn_enabled
+            if isinstance(belief_crossattn_enabled, bool)
+            else str(belief_crossattn_enabled).lower() == "true"
+        )
+        self.belief_crossattn_dim = belief_crossattn_dim
+        self.belief_crossattn_gate_init = float(belief_crossattn_gate_init)
+        self.belief_crossattn_zero_init_output = (
+            belief_crossattn_zero_init_output
+            if isinstance(belief_crossattn_zero_init_output, bool)
+            else str(belief_crossattn_zero_init_output).lower() == "true"
+        )
         self.build_patch_embed()
         self.build_pos_embed()
         self.use_adaln_lora = use_adaln_lora
@@ -1539,6 +1616,10 @@ class MiniTrainDIT(WeightTrainingStat):
                     backend=atten_backend,
                     image_context_dim=None if extra_image_context_dim is None else model_channels,
                     use_wan_fp32_strategy=use_wan_fp32_strategy,
+                    belief_crossattn_enabled=self.belief_crossattn_enabled,
+                    belief_crossattn_dim=self.belief_crossattn_dim,
+                    belief_crossattn_gate_init=self.belief_crossattn_gate_init,
+                    belief_crossattn_zero_init_output=self.belief_crossattn_zero_init_output,
                 )
                 for _ in range(num_blocks)
             ]
@@ -1720,6 +1801,8 @@ class MiniTrainDIT(WeightTrainingStat):
         data_type: Optional[DataType] = DataType.VIDEO,
         intermediate_feature_ids: Optional[List[int]] = None,
         img_context_emb: Optional[torch.Tensor] = None,
+        belief_adaln_lora: Optional[torch.Tensor] = None,
+        belief_crossattn_emb: Optional[torch.Tensor] = None,
     ) -> torch.Tensor | List[torch.Tensor] | Tuple[torch.Tensor, List[torch.Tensor]]:
         """
         Args:
@@ -1747,12 +1830,57 @@ class MiniTrainDIT(WeightTrainingStat):
             context_input = (crossattn_emb, img_context_emb)
         else:
             context_input = crossattn_emb
+        if belief_crossattn_emb is not None:
+            belief_crossattn_emb = belief_crossattn_emb.to(device=x_B_T_H_W_D.device, dtype=x_B_T_H_W_D.dtype)
+            if belief_crossattn_emb.ndim != 3:
+                raise ValueError(
+                    "belief_crossattn_emb must have shape [B,N,D], "
+                    f"got {tuple(belief_crossattn_emb.shape)}"
+                )
+            if belief_crossattn_emb.shape[0] != x_B_T_H_W_D.shape[0]:
+                raise ValueError(
+                    "belief_crossattn_emb batch mismatch: "
+                    f"{belief_crossattn_emb.shape[0]} vs {x_B_T_H_W_D.shape[0]}"
+                )
 
         with amp.autocast("cuda", enabled=self.use_wan_fp32_strategy, dtype=torch.float32):
             if timesteps_B_T.ndim == 1:
                 timesteps_B_T = timesteps_B_T.unsqueeze(1)
             t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder(timesteps_B_T)
             t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
+            if belief_adaln_lora is not None:
+                belief_adaln_lora = belief_adaln_lora.to(
+                    device=t_embedding_B_T_D.device,
+                    dtype=adaln_lora_B_T_3D.dtype if adaln_lora_B_T_3D is not None else t_embedding_B_T_D.dtype,
+                )
+                if belief_adaln_lora.ndim != 3:
+                    raise ValueError(
+                        "belief_adaln_lora must have shape [B,T,3D], "
+                        f"got {tuple(belief_adaln_lora.shape)}"
+                    )
+                if belief_adaln_lora.shape[0] != t_embedding_B_T_D.shape[0]:
+                    raise ValueError(
+                        "belief_adaln_lora batch mismatch: "
+                        f"{belief_adaln_lora.shape[0]} vs {t_embedding_B_T_D.shape[0]}"
+                    )
+                if belief_adaln_lora.shape[1] == 1 and t_embedding_B_T_D.shape[1] != 1:
+                    belief_adaln_lora = belief_adaln_lora.expand(-1, t_embedding_B_T_D.shape[1], -1)
+                if belief_adaln_lora.shape[1] != t_embedding_B_T_D.shape[1]:
+                    raise ValueError(
+                        "belief_adaln_lora temporal mismatch: "
+                        f"{belief_adaln_lora.shape[1]} vs {t_embedding_B_T_D.shape[1]}"
+                    )
+                expected = 3 * t_embedding_B_T_D.shape[-1]
+                if belief_adaln_lora.shape[-1] != expected:
+                    raise ValueError(
+                        "belief_adaln_lora feature mismatch: "
+                        f"{belief_adaln_lora.shape[-1]} vs expected {expected}"
+                    )
+                adaln_lora_B_T_3D = (
+                    belief_adaln_lora
+                    if adaln_lora_B_T_3D is None
+                    else adaln_lora_B_T_3D + belief_adaln_lora
+                )
 
         # for logging purpose
         affline_scale_log_info = {}
@@ -1777,6 +1905,7 @@ class MiniTrainDIT(WeightTrainingStat):
                 context_input,
                 rope_emb_L_1_1_D=rope_emb_L_1_1_D,
                 adaln_lora_B_T_3D=adaln_lora_B_T_3D,
+                belief_crossattn_emb=belief_crossattn_emb,
                 extra_per_block_pos_emb=extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D,
             )
             if intermediate_feature_ids and i in intermediate_feature_ids:

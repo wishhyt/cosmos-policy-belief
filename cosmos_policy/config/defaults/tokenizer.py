@@ -17,16 +17,35 @@
 Cosmos Policy tokenizer registration with deterministic seeding support.
 """
 
+import os
+
 from hydra.core.config_store import ConfigStore
 
 from cosmos_policy._src.imaginaire.lazy_config import LazyCall as L
 from cosmos_policy.tokenizers.wan2pt1 import Wan2pt1VAEInterface
 
+DEFAULT_POLICY_TOKENIZER_PATH = "hf://nvidia/Cosmos-Predict2-2B-Video2World/tokenizer/tokenizer.pth"
+DEFAULT_POLICY_TOKENIZER_MEAN_STD_PATH = "hf://nvidia/Cosmos-Predict2-2B-Video2World/tokenizer/mean_std.pt"
+
+
+def policy_tokenizer_path() -> str:
+    return os.environ.get("COSMOS_POLICY_TOKENIZER_PATH", DEFAULT_POLICY_TOKENIZER_PATH)
+
+
+def policy_tokenizer_mean_std_path() -> str:
+    return os.environ.get("COSMOS_POLICY_TOKENIZER_MEAN_STD_PATH", DEFAULT_POLICY_TOKENIZER_MEAN_STD_PATH)
+
+
+def policy_tokenizer_load_mean_std() -> bool:
+    return os.environ.get("COSMOS_POLICY_TOKENIZER_LOAD_MEAN_STD", "false").lower() == "true"
+
+
 # Policy-specific wan2pt1 tokenizer with deterministic seeding
 PolicyWan2pt1VAEConfig = L(Wan2pt1VAEInterface)(
-    vae_pth="hf://nvidia/Cosmos-Predict2-2B-Video2World/tokenizer/tokenizer.pth",
+    vae_pth=policy_tokenizer_path(),
     s3_credential_path="credentials/s3_training.secret",
-    load_mean_std=False,
+    load_mean_std=policy_tokenizer_load_mean_std(),
+    mean_std_path=policy_tokenizer_mean_std_path(),
     temporal_window=4,
     is_parallel=False,
     cp_grid_shape=None,

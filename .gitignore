@@ -1,2 +1,13 @@
 /.cuda-name
 /build
+
+__pycache__/
+*.py[cod]
+*.log
+*.out
+*.err
+MUJOCO_LOG.TXT
+rollouts/
+generated/
+outputs/
+checkpoints/

@@ -36,6 +36,34 @@ from cosmos_policy._src.imaginaire.utils.context_managers import data_loader_ini
 from cosmos_policy._src.imaginaire.utils.launch import log_reproducible_setup
 
 
+def _maybe_defer_fsdp_for_consolidated_pt(config: Config) -> None:
+    """Instantiate unsharded when finetuning FSDP from a consolidated .pt checkpoint.
+
+    The public Cosmos Policy checkpoint is a normal PyTorch state_dict. If the
+    model is instantiated with FSDP first, its parameters are DTensors and a
+    direct model.load_state_dict() mixes Tensor and DTensor during copy. For
+    this one case we instantiate as a regular model, let the trainer load the
+    .pt weights, and then apply FSDP before optimizer creation.
+    """
+    load_path = str(config.checkpoint.load_path or "")
+    if (
+        config.trainer.distributed_parallelism == "fsdp"
+        and load_path.endswith(".pt")
+        and not config.checkpoint.load_training_state
+        and getattr(config.model.config, "fsdp_shard_size", 1) > 1
+        and os.environ.get("COSMOS_DEFER_FSDP_FOR_PT_LOAD", "true").lower() == "true"
+    ):
+        fsdp_shard_size = int(config.model.config.fsdp_shard_size)
+        os.environ["COSMOS_DEFER_FSDP_SHARD_SIZE"] = str(fsdp_shard_size)
+        config.model.config.fsdp_shard_size = 1
+        logging.info(
+            "Deferring FSDP until after consolidated .pt checkpoint load "
+            f"(fsdp_shard_size={fsdp_shard_size})."
+        )
+    else:
+        os.environ.pop("COSMOS_DEFER_FSDP_SHARD_SIZE", None)
+
+
 @logging.catch(reraise=True)
 def launch(config: Config, args: argparse.Namespace) -> None:
     # Need to initialize the distributed environment before calling config.validate() because it tries to synchronize
@@ -46,6 +74,7 @@ def launch(config: Config, args: argparse.Namespace) -> None:
 
     # Check that the config is valid
     config.validate()
+    _maybe_defer_fsdp_for_consolidated_pt(config)
     # Freeze the config so developers don't change it during training.
     config.freeze()  # type: ignore
     trainer = config.trainer.type(config)
@@ -74,6 +103,11 @@ def launch(config: Config, args: argparse.Namespace) -> None:
             batch_size=config.dataloader_train.batch_size,
             drop_last=config.dataloader_train.drop_last,
             num_workers=config.dataloader_train.num_workers,
+            prefetch_factor=(
+                getattr(config.dataloader_train, "prefetch_factor", None)
+                if config.dataloader_train.num_workers > 0
+                else None
+            ),
             persistent_workers=config.dataloader_train.persistent_workers,
             pin_memory=config.dataloader_train.pin_memory,
             pin_memory_device=config.dataloader_train.pin_memory_device,
@@ -97,6 +131,11 @@ def launch(config: Config, args: argparse.Namespace) -> None:
                 batch_size=config.dataloader_val.batch_size,
                 drop_last=config.dataloader_val.drop_last,
                 num_workers=config.dataloader_val.num_workers,
+                prefetch_factor=(
+                    getattr(config.dataloader_val, "prefetch_factor", None)
+                    if config.dataloader_val.num_workers > 0
+                    else None
+                ),
                 persistent_workers=config.dataloader_val.persistent_workers,
                 pin_memory=config.dataloader_val.pin_memory,
                 pin_memory_device=config.dataloader_val.pin_memory_device,

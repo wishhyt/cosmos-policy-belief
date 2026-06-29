@@ -481,6 +481,10 @@ class Wan2pt1VAEInterface(VideoTokenizerInterface):
                 "hf://nvidia/Cosmos-Predict2-2B-Video2World/tokenizer/tokenizer.pth",
             ),
             s3_credential_path=kwargs.get("s3_credential_path", "credentials/s3_training.secret"),
+            mean_std_path=kwargs.get(
+                "mean_std_path",
+                "hf://nvidia/Cosmos-Predict2-2B-Video2World/tokenizer/mean_std.pt",
+            ),
             temporal_window=kwargs.get("temporal_window", 4),
             is_parallel=kwargs.get("is_parallel", False),
             cp_grid_shape=kwargs.get("cp_grid_shape", None),

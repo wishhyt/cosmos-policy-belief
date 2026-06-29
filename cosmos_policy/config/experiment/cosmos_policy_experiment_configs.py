@@ -37,6 +37,22 @@ val_sampling_size_override = dict(
 BASE_DATASETS_DIR = os.environ.get("BASE_DATASETS_DIR", ".")
 
 
+def maybe_get_checkpoint_path(uri: str) -> str:
+    """Avoid import-time HF downloads while config modules are being registered.
+
+    Cosmos loads every experiment config module before applying the selected
+    experiment override. Resolving an hf:// checkpoint here can unexpectedly
+    require auth for unrelated gated repos. The selected eval/training entry can
+    still pass a concrete checkpoint path, and model_loader overrides
+    config.checkpoint.load_path before validation.
+    """
+
+    defer = os.environ.get("COSMOS_DEFER_CONFIG_CHECKPOINT_DOWNLOAD", "true").lower() == "true"
+    if defer and uri.startswith("hf://"):
+        return uri
+    return get_checkpoint_path(uri)
+
+
 # *** Main checkpoint ***
 libero_all_4_suites_dataset = L(LIBERODataset)(
     data_dir=os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only"),  # Successful demos
@@ -145,7 +161,7 @@ cosmos_predict2_2b_480p_libero = LazyDict(
             context_parallel_size=1,
         ),
         checkpoint=dict(
-            load_path=get_checkpoint_path("hf://nvidia/Cosmos-Predict2-2B-Video2World/model-480p-16fps.pt"),
+            load_path=maybe_get_checkpoint_path("hf://nvidia/Cosmos-Predict2-2B-Video2World/model-480p-16fps.pt"),
             load_training_state=False,  # This means do not load train state from the base checkpoint above (load_path); but when resuming this job, will load train state
             strict_resume=False,
             save_iter=1000,
@@ -197,6 +213,456 @@ cosmos_predict2_2b_480p_libero__inference_only = LazyDict(
         job=dict(
             group="cosmos_v2_inference",
             name="cosmos_predict2_2b_480p_libero__inference_only",
+        ),
+    )
+)
+
+libero_all_4_suites_memory_frame_dataset = L(LIBERODataset)(
+    data_dir=os.environ.get(
+        "COSMOS_MEMORY_LIBERO_DATA_DIR",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only"),
+    ),
+    t5_text_embeddings_path=os.environ.get(
+        "COSMOS_MEMORY_T5_EMBEDDINGS",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "t5_embeddings.pkl"),
+    ),
+    chunk_size=16,
+    use_image_aug=True,
+    use_wrist_images=True,
+    use_proprio=True,
+    use_memory_frame=True,
+    memory_frame_manifest_path=os.environ.get("COSMOS_MEMORY_FRAME_MANIFEST", ""),
+    memory_frame_variant=os.environ.get("COSMOS_MEMORY_FRAME_VARIANT", "correct"),
+    memory_frame_dim=36,
+    memory_frame_missing_policy=os.environ.get("COSMOS_MEMORY_FRAME_MISSING_POLICY", "error"),
+    memory_frame_filter_samples=os.environ.get("COSMOS_MEMORY_FRAME_FILTER_SAMPLES", "true").lower() == "true",
+    return_memory_frame_negative=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "") != "",
+    memory_frame_negative_variant=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "shuffled"),
+    normalize_proprio=True,
+    normalize_actions=True,
+    num_duplicates_per_image=4,
+    use_stronger_image_aug=True,
+    rollout_data_dir=os.environ.get("COSMOS_MEMORY_ROLLOUT_DATA_DIR", ""),
+    demonstration_sampling_prob=float(os.environ.get("COSMOS_MEMORY_DEMONSTRATION_SAMPLING_PROB", "1.0")),
+    success_rollout_sampling_prob=float(os.environ.get("COSMOS_MEMORY_SUCCESS_ROLLOUT_SAMPLING_PROB", "0.5")),
+    return_value_function_returns=True,
+    gamma=0.99,
+)
+cosmos_predict2_2b_480p_libero_memory_frame = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_libero",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                state_t=10,  # blank, proprio, memory, wrist, primary, action, future proprio, future wrist, future primary, value
+                min_num_conditional_frames=5,  # blank + proprio + memory + wrist + primary
+                max_num_conditional_frames=5,
+                memory_counterfactual_loss_weight=float(
+                    os.environ.get("COSMOS_MEMORY_COUNTERFACTUAL_LOSS_WEIGHT", "0.0")
+                ),
+                memory_counterfactual_margin=float(os.environ.get("COSMOS_MEMORY_COUNTERFACTUAL_MARGIN", "0.0")),
+                memory_slot_success_loss_weight=float(
+                    os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_LOSS_WEIGHT", "0.0")
+                ),
+                memory_slot_success_pos_weight=float(os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_POS_WEIGHT", "1.0")),
+                memory_slot_success_head_hidden_dim=int(
+                    os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_HEAD_HIDDEN_DIM", "128")
+                ),
+                memory_slot_success_feature_dim=int(
+                    os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_FEATURE_DIM", "0")
+                ),
+                tokenizer=dict(
+                    chunk_duration=37,  # 1 blank + 9 latent frames * 4 duplicated images
+                ),
+            ),
+        ),
+        dataloader_train=L(DataLoader)(
+            num_workers=12,
+            persistent_workers=True,
+            pin_memory=True,
+            dataset=libero_all_4_suites_memory_frame_dataset,
+            sampler=L(DistributedSampler)(
+                dataset=libero_all_4_suites_memory_frame_dataset,
+                num_replicas=L(parallel_state.get_data_parallel_world_size)(),
+                rank=L(parallel_state.get_data_parallel_rank)(),
+                shuffle=True,
+                seed=0,
+            ),
+            batch_size=30,
+            drop_last=True,
+        ),
+        job=dict(
+            group="cosmos_v2_finetune",
+            name="cosmos_predict2_2b_480p_libero_memory_frame",
+        ),
+    )
+)
+cosmos_predict2_2b_480p_libero_memory_frame__inference_only = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_libero_memory_frame",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                sde=L(HybridEDMSDE)(
+                    sigma_max=80,
+                    sigma_min=4,
+                )
+            )
+        ),
+        job=dict(
+            group="cosmos_v2_inference",
+            name="cosmos_predict2_2b_480p_libero_memory_frame__inference_only",
+        ),
+    )
+)
+
+libero_all_4_suites_state_tokens_dataset = L(LIBERODataset)(
+    data_dir=os.environ.get(
+        "COSMOS_MEMORY_LIBERO_DATA_DIR",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only"),
+    ),
+    t5_text_embeddings_path=os.environ.get(
+        "COSMOS_MEMORY_T5_EMBEDDINGS",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "t5_embeddings.pkl"),
+    ),
+    chunk_size=16,
+    use_image_aug=True,
+    use_wrist_images=True,
+    use_proprio=True,
+    use_adapter_state=True,
+    adapter_state_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_DIM", "36")),
+    use_adapter_state_tokens=os.environ.get("COSMOS_ADAPTER_STATE_USE_TYPED_TOKENS", "false").lower() == "true",
+    adapter_state_max_tokens=int(os.environ.get("COSMOS_ADAPTER_STATE_MAX_TOKENS", "32")),
+    adapter_state_token_feature_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_FEATURE_DIM", "64")),
+    memory_frame_manifest_path=os.environ.get("COSMOS_MEMORY_FRAME_MANIFEST", ""),
+    memory_frame_variant=os.environ.get("COSMOS_MEMORY_FRAME_VARIANT", "correct"),
+    memory_frame_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_DIM", "36")),
+    memory_frame_missing_policy=os.environ.get("COSMOS_MEMORY_FRAME_MISSING_POLICY", "error"),
+    memory_frame_filter_samples=os.environ.get("COSMOS_MEMORY_FRAME_FILTER_SAMPLES", "true").lower() == "true",
+    memory_manifest_sample_mode=os.environ.get("COSMOS_MEMORY_MANIFEST_SAMPLE_MODE", "false").lower() == "true",
+    memory_manifest_lazy_load=os.environ.get("COSMOS_MEMORY_MANIFEST_LAZY_LOAD", "false").lower() == "true",
+    lazy_episode_cache_size=int(os.environ.get("COSMOS_MEMORY_LAZY_EPISODE_CACHE_SIZE", "8")),
+    memory_text_field=os.environ.get("COSMOS_MEMORY_TEXT_FIELD", ""),
+    return_memory_frame_negative=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "") != "",
+    memory_frame_negative_variant=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "shuffled"),
+    normalize_proprio=True,
+    normalize_actions=True,
+    num_duplicates_per_image=4,
+    use_stronger_image_aug=True,
+    rollout_data_dir=os.environ.get("COSMOS_MEMORY_ROLLOUT_DATA_DIR", ""),
+    demonstration_sampling_prob=float(os.environ.get("COSMOS_MEMORY_DEMONSTRATION_SAMPLING_PROB", "1.0")),
+    success_rollout_sampling_prob=float(os.environ.get("COSMOS_MEMORY_SUCCESS_ROLLOUT_SAMPLING_PROB", "0.5")),
+    return_value_function_returns=True,
+    gamma=0.99,
+)
+
+libero_value_grpo_dataset = L(LIBERODataset)(
+    data_dir=os.environ.get(
+        "COSMOS_MEMORY_LIBERO_DATA_DIR",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only"),
+    ),
+    t5_text_embeddings_path=os.environ.get(
+        "COSMOS_MEMORY_T5_EMBEDDINGS",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "t5_embeddings.pkl"),
+    ),
+    chunk_size=16,
+    use_image_aug=True,
+    use_wrist_images=True,
+    use_proprio=True,
+    use_memory_frame=False,
+    use_adapter_state=False,
+    memory_frame_manifest_path=os.environ.get("COSMOS_MEMORY_FRAME_MANIFEST", ""),
+    memory_frame_variant=os.environ.get("COSMOS_MEMORY_FRAME_VARIANT", "correct"),
+    memory_frame_missing_policy=os.environ.get("COSMOS_MEMORY_FRAME_MISSING_POLICY", "error"),
+    memory_frame_filter_samples=False,
+    memory_manifest_sample_mode=True,
+    memory_manifest_lazy_load=os.environ.get("COSMOS_MEMORY_MANIFEST_LAZY_LOAD", "false").lower() == "true",
+    lazy_episode_cache_size=int(os.environ.get("COSMOS_MEMORY_LAZY_EPISODE_CACHE_SIZE", "8")),
+    normalize_proprio=True,
+    normalize_actions=True,
+    num_duplicates_per_image=4,
+    use_stronger_image_aug=True,
+    rollout_data_dir="",
+    demonstration_sampling_prob=1.0,
+    success_rollout_sampling_prob=0.5,
+    return_value_function_returns=True,
+    gamma=0.99,
+)
+cosmos_predict2_2b_480p_libero_value_grpo = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_libero",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                conditioner=dict(
+                    text=dict(
+                        dropout_rate=0.0,
+                    ),
+                ),
+                state_t=9,
+                min_num_conditional_frames=4,
+                max_num_conditional_frames=4,
+                mask_loss_for_action_future_state_prediction=True,
+                action_loss_multiplier=int(os.environ.get("COSMOS_ACTION_LOSS_MULTIPLIER", "1")),
+                grpo_actor_loss_weight=float(os.environ.get("COSMOS_GRPO_ACTOR_LOSS_WEIGHT", "0.05")),
+                grpo_bc_anchor_weight=float(os.environ.get("COSMOS_GRPO_BC_ANCHOR_WEIGHT", "1.0")),
+                grpo_loss_temperature=float(os.environ.get("COSMOS_GRPO_LOSS_TEMPERATURE", "0.2")),
+                grpo_clip_ratio_low=float(os.environ.get("COSMOS_GRPO_CLIP_RATIO_LOW", "0.05")),
+                grpo_clip_ratio_high=float(os.environ.get("COSMOS_GRPO_CLIP_RATIO_HIGH", "0.05")),
+                grpo_clip_ratio_c=float(os.environ.get("COSMOS_GRPO_CLIP_RATIO_C", "0.0")),
+                tokenizer=dict(
+                    chunk_duration=33,
+                ),
+            ),
+        ),
+        dataloader_train=L(DataLoader)(
+            num_workers=12,
+            persistent_workers=True,
+            pin_memory=True,
+            dataset=libero_value_grpo_dataset,
+            sampler=L(DistributedSampler)(
+                dataset=libero_value_grpo_dataset,
+                num_replicas=L(parallel_state.get_data_parallel_world_size)(),
+                rank=L(parallel_state.get_data_parallel_rank)(),
+                shuffle=True,
+                seed=0,
+            ),
+            batch_size=30,
+            drop_last=True,
+        ),
+        job=dict(
+            group="cosmos_v2_value_grpo",
+            name="cosmos_predict2_2b_480p_libero_value_grpo",
+        ),
+    )
+)
+
+libero_manifest_bc_dataset = L(LIBERODataset)(
+    data_dir=os.environ.get(
+        "COSMOS_MEMORY_LIBERO_DATA_DIR",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only"),
+    ),
+    t5_text_embeddings_path=os.environ.get(
+        "COSMOS_MEMORY_T5_EMBEDDINGS",
+        os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "t5_embeddings.pkl"),
+    ),
+    chunk_size=16,
+    use_image_aug=True,
+    use_wrist_images=True,
+    use_proprio=True,
+    use_memory_frame=False,
+    use_adapter_state=False,
+    memory_frame_manifest_path=os.environ.get("COSMOS_MEMORY_FRAME_MANIFEST", ""),
+    memory_frame_variant=os.environ.get("COSMOS_MEMORY_FRAME_VARIANT", "correct"),
+    memory_frame_missing_policy=os.environ.get("COSMOS_MEMORY_FRAME_MISSING_POLICY", "error"),
+    memory_frame_filter_samples=False,
+    memory_manifest_sample_mode=True,
+    memory_manifest_lazy_load=os.environ.get("COSMOS_MEMORY_MANIFEST_LAZY_LOAD", "false").lower() == "true",
+    memory_manifest_policy_sample_prob=float(os.environ.get("COSMOS_MEMORY_MANIFEST_POLICY_SAMPLE_PROB", "1.0")),
+    memory_manifest_world_sample_prob=float(os.environ.get("COSMOS_MEMORY_MANIFEST_WORLD_SAMPLE_PROB", "0.0")),
+    memory_manifest_value_sample_prob=float(os.environ.get("COSMOS_MEMORY_MANIFEST_VALUE_SAMPLE_PROB", "0.0")),
+    memory_manifest_value_mode=os.environ.get("COSMOS_MEMORY_MANIFEST_VALUE_MODE", "mc_return"),
+    lazy_episode_cache_size=int(os.environ.get("COSMOS_MEMORY_LAZY_EPISODE_CACHE_SIZE", "8")),
+    memory_text_field=os.environ.get("COSMOS_MEMORY_TEXT_FIELD", ""),
+    normalize_proprio=True,
+    normalize_actions=True,
+    num_duplicates_per_image=4,
+    use_stronger_image_aug=True,
+    rollout_data_dir="",
+    demonstration_sampling_prob=1.0,
+    success_rollout_sampling_prob=0.5,
+    return_value_function_returns=True,
+    gamma=0.99,
+)
+cosmos_predict2_2b_480p_libero_manifest_bc = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_libero",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                conditioner=dict(
+                    text=dict(
+                        dropout_rate=0.0,
+                    ),
+                ),
+                state_t=9,
+                min_num_conditional_frames=4,
+                max_num_conditional_frames=4,
+                mask_loss_for_action_future_state_prediction=False,
+                action_loss_multiplier=int(os.environ.get("COSMOS_ACTION_LOSS_MULTIPLIER", "1")),
+                tokenizer=dict(
+                    chunk_duration=33,
+                ),
+            ),
+        ),
+        dataloader_train=L(DataLoader)(
+            num_workers=12,
+            persistent_workers=True,
+            pin_memory=True,
+            dataset=libero_manifest_bc_dataset,
+            sampler=L(DistributedSampler)(
+                dataset=libero_manifest_bc_dataset,
+                num_replicas=L(parallel_state.get_data_parallel_world_size)(),
+                rank=L(parallel_state.get_data_parallel_rank)(),
+                shuffle=True,
+                seed=0,
+            ),
+            batch_size=30,
+            drop_last=True,
+        ),
+        job=dict(
+            group="cosmos_v2_manifest_bc",
+            name="cosmos_predict2_2b_480p_libero_manifest_bc",
+        ),
+    )
+)
+cosmos_predict2_2b_480p_libero_state_tokens = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_libero",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                conditioner=dict(
+                    text=dict(
+                        dropout_rate=0.0,
+                    ),
+                ),
+                state_t=9,
+                min_num_conditional_frames=4,
+                max_num_conditional_frames=4,
+                adapter_state_conditioning_enabled=True,
+                adapter_state_injection_mode=os.environ.get("COSMOS_ADAPTER_STATE_INJECTION_MODE", "text_prefix"),
+                adapter_state_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_DIM", "36")),
+                adapter_state_num_prefix_tokens=int(os.environ.get("COSMOS_ADAPTER_STATE_NUM_PREFIX_TOKENS", "16")),
+                adapter_state_token_dim=1024,
+                adapter_state_wam_hidden_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_WAM_HIDDEN_DIM", "2048")),
+                adapter_state_hidden_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_HIDDEN_DIM", "512")),
+                adapter_state_gate_init=float(os.environ.get("COSMOS_ADAPTER_STATE_GATE_INIT", "1.0")),
+                adapter_state_zero_init_output=os.environ.get("COSMOS_ADAPTER_STATE_ZERO_INIT_OUTPUT", "true").lower()
+                == "true",
+                adapter_state_belief_crossattn_enabled=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ENABLED", "false"
+                ).lower()
+                == "true",
+                adapter_state_belief_crossattn_dim=int(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_DIM", "2048")
+                ),
+                adapter_state_belief_crossattn_gate_init=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_GATE_INIT", "1.0")
+                ),
+                adapter_state_belief_crossattn_zero_init_output=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ZERO_INIT_OUTPUT", "true"
+                ).lower()
+                == "true",
+                adapter_state_belief_crossattn_retrieval_num_queries=int(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_NUM_QUERIES", "0")
+                ),
+                adapter_state_belief_crossattn_retrieval_gate_init=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_GATE_INIT", "0.0")
+                ),
+                adapter_state_belief_crossattn_include_raw_tokens=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_INCLUDE_RAW_TOKENS", "true"
+                ).lower()
+                == "true",
+                adapter_state_use_typed_tokens=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_USE_TYPED_TOKENS", "false"
+                ).lower()
+                == "true",
+                adapter_state_max_tokens=int(os.environ.get("COSMOS_ADAPTER_STATE_MAX_TOKENS", "32")),
+                adapter_state_token_feature_dim=int(
+                    os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_FEATURE_DIM", "64")
+                ),
+                adapter_state_token_num_heads=int(os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_NUM_HEADS", "8")),
+                adapter_state_zero_preserve=os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE", "false").lower()
+                == "true",
+                adapter_state_zero_preserve_eps=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE_EPS", "1e-8")
+                ),
+                adapter_state_token_placement=os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_PLACEMENT", "leading"),
+                adapter_state_freeze_dit=os.environ.get("COSMOS_ADAPTER_STATE_FREEZE_DIT", "false").lower()
+                == "true",
+                adapter_state_dit_trainable_patterns=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_DIT_TRAINABLE_PATTERNS", ""
+                ),
+                adapter_state_counterfactual_loss_weight=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_COUNTERFACTUAL_LOSS_WEIGHT", "0.0")
+                ),
+                adapter_state_counterfactual_margin=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_COUNTERFACTUAL_MARGIN", "0.0")
+                ),
+                adapter_state_behavior_negative_loss_weight=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BEHAVIOR_NEGATIVE_LOSS_WEIGHT", "0.0")
+                ),
+                adapter_state_positive_zero_loss_weight=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_POSITIVE_ZERO_LOSS_WEIGHT", "0.0")
+                ),
+                adapter_state_positive_zero_margin=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_POSITIVE_ZERO_MARGIN", "0.0")
+                ),
+                memory_slot_success_loss_weight=float(
+                    os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_LOSS_WEIGHT", "0.0")
+                ),
+                memory_slot_success_pos_weight=float(os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_POS_WEIGHT", "1.0")),
+                memory_slot_success_head_hidden_dim=int(
+                    os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_HEAD_HIDDEN_DIM", "128")
+                ),
+                memory_slot_success_feature_dim=int(
+                    os.environ.get("COSMOS_MEMORY_SLOT_SUCCESS_FEATURE_DIM", "0")
+                ),
+                action_loss_multiplier=int(os.environ.get("COSMOS_ACTION_LOSS_MULTIPLIER", "1")),
+                tokenizer=dict(
+                    chunk_duration=33,
+                ),
+            ),
+        ),
+        dataloader_train=L(DataLoader)(
+            num_workers=12,
+            persistent_workers=True,
+            pin_memory=True,
+            dataset=libero_all_4_suites_state_tokens_dataset,
+            sampler=L(DistributedSampler)(
+                dataset=libero_all_4_suites_state_tokens_dataset,
+                num_replicas=L(parallel_state.get_data_parallel_world_size)(),
+                rank=L(parallel_state.get_data_parallel_rank)(),
+                shuffle=True,
+                seed=0,
+            ),
+            batch_size=30,
+            drop_last=True,
+        ),
+        job=dict(
+            group="cosmos_v2_finetune",
+            name="cosmos_predict2_2b_480p_libero_state_tokens",
+        ),
+    )
+)
+cosmos_predict2_2b_480p_libero_state_tokens__inference_only = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_libero_state_tokens",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                sde=L(HybridEDMSDE)(
+                    sigma_max=80,
+                    sigma_min=4,
+                )
+            )
+        ),
+        job=dict(
+            group="cosmos_v2_inference",
+            name="cosmos_predict2_2b_480p_libero_state_tokens__inference_only",
         ),
     )
 )
@@ -280,6 +746,158 @@ cosmos_predict2_2b_480p_robocasa_50_demos_per_task__inference = LazyDict(
         job=dict(
             group="cosmos_v2_inference",
             name="cosmos_predict2_2b_480p_robocasa_50_demos_per_task__inference",
+        ),
+    )
+)
+
+robocasa_50_demos_per_task_causal_belief_dataset = L(RoboCasaDataset)(
+    data_dir=os.path.join(BASE_DATASETS_DIR, "RoboCasa-Cosmos-Policy", "success_only"),
+    t5_text_embeddings_path=os.path.join(
+        BASE_DATASETS_DIR, "RoboCasa-Cosmos-Policy", "success_only", "t5_embeddings.pkl"
+    ),
+    chunk_size=32,
+    use_image_aug=True,
+    use_wrist_images=True,
+    use_third_person_images=True,
+    use_proprio=True,
+    normalize_proprio=True,
+    normalize_actions=True,
+    num_duplicates_per_image=4,
+    use_stronger_image_aug=True,
+    rollout_data_dir=os.environ.get("COSMOS_MEMORY_ROLLOUT_DATA_DIR", ""),
+    demonstration_sampling_prob=float(os.environ.get("COSMOS_MEMORY_DEMONSTRATION_SAMPLING_PROB", "1.0")),
+    success_rollout_sampling_prob=float(os.environ.get("COSMOS_MEMORY_SUCCESS_ROLLOUT_SAMPLING_PROB", "0.5")),
+    return_value_function_returns=True,
+    gamma=0.99,
+    use_adapter_state_tokens=os.environ.get("COSMOS_ADAPTER_STATE_USE_TYPED_TOKENS", "true").lower() == "true",
+    adapter_state_max_tokens=int(os.environ.get("COSMOS_ADAPTER_STATE_MAX_TOKENS", "8")),
+    adapter_state_token_feature_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_FEATURE_DIM", "64")),
+    memory_frame_manifest_path=os.environ.get("COSMOS_MEMORY_FRAME_MANIFEST", ""),
+    memory_frame_variant=os.environ.get("COSMOS_MEMORY_FRAME_VARIANT", "online"),
+    memory_frame_missing_policy=os.environ.get("COSMOS_MEMORY_FRAME_MISSING_POLICY", "error"),
+    return_memory_frame_negative=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "") != "",
+    memory_frame_negative_variant=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "shuffled"),
+)
+cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_robocasa_50_demos_per_task",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                state_t=11,
+                min_num_conditional_frames=5,
+                max_num_conditional_frames=5,
+                mask_loss_for_action_future_state_prediction=os.environ.get(
+                    "COSMOS_MASK_LOSS_FOR_ACTION_FUTURE_STATE_PREDICTION", "false"
+                ).lower()
+                == "true",
+                action_loss_multiplier=int(os.environ.get("COSMOS_ACTION_LOSS_MULTIPLIER", "1")),
+                adapter_state_conditioning_enabled=True,
+                adapter_state_injection_mode=os.environ.get("COSMOS_ADAPTER_STATE_INJECTION_MODE", "pcmb_crossattn"),
+                adapter_state_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_DIM", "36")),
+                adapter_state_num_prefix_tokens=int(os.environ.get("COSMOS_ADAPTER_STATE_NUM_PREFIX_TOKENS", "16")),
+                adapter_state_token_dim=1024,
+                adapter_state_wam_hidden_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_WAM_HIDDEN_DIM", "2048")),
+                adapter_state_hidden_dim=int(os.environ.get("COSMOS_ADAPTER_STATE_HIDDEN_DIM", "512")),
+                adapter_state_gate_init=float(os.environ.get("COSMOS_ADAPTER_STATE_GATE_INIT", "1.0")),
+                adapter_state_zero_init_output=os.environ.get("COSMOS_ADAPTER_STATE_ZERO_INIT_OUTPUT", "true").lower()
+                == "true",
+                adapter_state_belief_crossattn_enabled=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ENABLED", "true"
+                ).lower()
+                == "true",
+                adapter_state_belief_crossattn_dim=int(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_DIM", "2048")
+                ),
+                adapter_state_belief_crossattn_gate_init=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_GATE_INIT", "1.0")
+                ),
+                adapter_state_belief_crossattn_zero_init_output=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_ZERO_INIT_OUTPUT", "true"
+                ).lower()
+                == "true",
+                adapter_state_belief_crossattn_retrieval_num_queries=int(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_NUM_QUERIES", "6")
+                ),
+                adapter_state_belief_crossattn_retrieval_gate_init=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_GATE_INIT", "0.0")
+                ),
+                adapter_state_belief_crossattn_include_raw_tokens=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_INCLUDE_RAW_TOKENS", "true"
+                ).lower()
+                == "true",
+                adapter_state_use_typed_tokens=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_USE_TYPED_TOKENS", "true"
+                ).lower()
+                == "true",
+                adapter_state_max_tokens=int(os.environ.get("COSMOS_ADAPTER_STATE_MAX_TOKENS", "8")),
+                adapter_state_token_feature_dim=int(
+                    os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_FEATURE_DIM", "64")
+                ),
+                adapter_state_token_num_heads=int(os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_NUM_HEADS", "8")),
+                adapter_state_zero_preserve=os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE", "false").lower()
+                == "true",
+                adapter_state_zero_preserve_eps=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE_EPS", "1e-8")
+                ),
+                adapter_state_token_placement=os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_PLACEMENT", "leading"),
+                adapter_state_freeze_dit=os.environ.get("COSMOS_ADAPTER_STATE_FREEZE_DIT", "true").lower()
+                == "true",
+                adapter_state_dit_trainable_patterns=os.environ.get(
+                    "COSMOS_ADAPTER_STATE_DIT_TRAINABLE_PATTERNS",
+                    "belief_cross_attn,layer_norm_belief_attn,belief_cross_gate",
+                ),
+                adapter_state_positive_zero_loss_weight=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_POSITIVE_ZERO_LOSS_WEIGHT", "0.08")
+                ),
+                adapter_state_positive_zero_margin=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_POSITIVE_ZERO_MARGIN", "0.0015")
+                ),
+                tokenizer=dict(
+                    chunk_duration=41,
+                ),
+            ),
+        ),
+        dataloader_train=L(DataLoader)(
+            num_workers=8,
+            persistent_workers=True,
+            pin_memory=True,
+            dataset=robocasa_50_demos_per_task_causal_belief_dataset,
+            sampler=L(DistributedSampler)(
+                dataset=robocasa_50_demos_per_task_causal_belief_dataset,
+                num_replicas=L(parallel_state.get_data_parallel_world_size)(),
+                rank=L(parallel_state.get_data_parallel_rank)(),
+                shuffle=True,
+                seed=0,
+            ),
+            batch_size=25,
+            drop_last=True,
+        ),
+        job=dict(
+            group="cosmos_v2_finetune",
+            name="cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief",
+        ),
+    )
+)
+cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief__inference = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief",
+            "_self_",
+        ],
+        model=L(CosmosPolicyVideo2WorldModel)(
+            config=dict(
+                sde=L(HybridEDMSDE)(
+                    sigma_max=80,
+                    sigma_min=4,
+                )
+            )
+        ),
+        job=dict(
+            group="cosmos_v2_inference",
+            name="cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief__inference",
         ),
     )
 )
@@ -401,7 +1019,7 @@ cosmos_predict2_2b_480p_aloha_185_demos_4_tasks_mixture_foldshirt15_candiesinbow
         ],
         checkpoint=dict(
             # Resume from 50K checkpoint of base Cosmos Policy run
-            load_path=get_checkpoint_path(
+            load_path=maybe_get_checkpoint_path(
                 "hf://nvidia/Cosmos-Policy-ALOHA-Predict2-2B/Cosmos-Policy-ALOHA-Predict2-2B.pt"
             ),
         ),
@@ -469,9 +1087,17 @@ def register_configs():
         # LIBERO
         cosmos_predict2_2b_480p_libero,  # *** Main checkpoint ***
         cosmos_predict2_2b_480p_libero__inference_only,
+        cosmos_predict2_2b_480p_libero_memory_frame,
+        cosmos_predict2_2b_480p_libero_memory_frame__inference_only,
+        cosmos_predict2_2b_480p_libero_value_grpo,
+        cosmos_predict2_2b_480p_libero_manifest_bc,
+        cosmos_predict2_2b_480p_libero_state_tokens,
+        cosmos_predict2_2b_480p_libero_state_tokens__inference_only,
         # RoboCasa
         cosmos_predict2_2b_480p_robocasa_50_demos_per_task,  # *** Main checkpoint ***
         cosmos_predict2_2b_480p_robocasa_50_demos_per_task__inference,
+        cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief,
+        cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief__inference,
         # ALOHA
         cosmos_predict2_2b_480p_aloha_185_demos_4_tasks_mixture_foldshirt15_candiesinbowl45_candyinbag45_eggplantchickenonplate80,  # *** Main checkpoint ***
         cosmos_predict2_2b_480p_aloha_185_demos_4_tasks_mixture_foldshirt15_candiesinbowl45_candyinbag45_eggplantchickenonplate80__inference_only,

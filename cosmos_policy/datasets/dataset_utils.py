@@ -200,14 +200,20 @@ def rescale_data(data, dataset_stats, data_key, non_negative_only=False, scale_m
         arr = episode_data[data_key]
         curr_min = dataset_stats[f"{data_key}_min"]
         curr_max = dataset_stats[f"{data_key}_max"]
+        denom = curr_max - curr_min
+        valid_range = np.abs(denom) > 1e-8
+        unit_arr = np.zeros_like(arr, dtype=np.float32)
+        np.divide(arr - curr_min, denom, out=unit_arr, where=valid_range)
 
-        # First, scale to [-1,+1] or [0,+1]:
+        # First, scale to [-1,+1] or [0,+1]. Constant dimensions carry no
+        # ordering information in the current data slice, so map them to 0
+        # instead of producing NaNs through division by zero.
         # - For [-1,+1]: x_new = 2 * ((x - curr_min) / (curr_max - curr_min)) - 1
         # - For [0,+1]: x_new = (x - curr_min) / (curr_max - curr_min)
         if not non_negative_only:  # [-1,+1]
-            rescaled_arr = 2 * ((arr - curr_min) / (curr_max - curr_min)) - 1
+            rescaled_arr = np.where(valid_range, 2 * unit_arr - 1, 0.0)
         else:  # [0,+1]
-            rescaled_arr = (arr - curr_min) / (curr_max - curr_min)
+            rescaled_arr = np.where(valid_range, unit_arr, 0.0)
 
         # Scale to [-scale_multiplier,+scale_multiplier] or [0,+scale_multiplier]
         rescaled_arr = scale_multiplier * rescaled_arr
@@ -239,12 +245,16 @@ def rescale_episode_data(episode_data, dataset_stats, data_key, non_negative_onl
     arr = episode_data[data_key]
     curr_min = dataset_stats[f"{data_key}_min"]
     curr_max = dataset_stats[f"{data_key}_max"]
+    denom = curr_max - curr_min
+    valid_range = np.abs(denom) > 1e-8
+    unit_arr = np.zeros_like(arr, dtype=np.float32)
+    np.divide(arr - curr_min, denom, out=unit_arr, where=valid_range)
 
     # First, scale to [-1,+1] or [0,+1]:
     if not non_negative_only:  # [-1,+1]
-        rescaled_arr = 2 * ((arr - curr_min) / (curr_max - curr_min)) - 1
+        rescaled_arr = np.where(valid_range, 2 * unit_arr - 1, 0.0)
     else:  # [0,+1]
-        rescaled_arr = (arr - curr_min) / (curr_max - curr_min)
+        rescaled_arr = np.where(valid_range, unit_arr, 0.0)
 
     # Scale to [-scale_multiplier,+scale_multiplier] or [0,+scale_multiplier]
     rescaled_arr = scale_multiplier * rescaled_arr

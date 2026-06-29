@@ -30,8 +30,10 @@ from dataclasses import dataclass, fields
 from typing import Any, Dict, Optional, Tuple
 
 import torch
+from torch import nn
 
 from cosmos_policy._src.predict2.conditioner import (
+    AbstractEmbModel,
     DataType,
     broadcast_condition,
 )
@@ -90,6 +92,14 @@ class Text2WorldCondition(BaseCondition):
     data_type: DataType = DataType.VIDEO
     padding_mask: Optional[torch.Tensor] = None
     fps: Optional[torch.Tensor] = None
+    # OVTSF belief/state side channel. These fields are intentionally separate
+    # from crossattn_emb so belief does not masquerade as T5/text context.
+    belief_adaln_tokens: Optional[torch.Tensor] = None
+    belief_adaln_token_mask: Optional[torch.Tensor] = None
+    belief_adaln_lora: Optional[torch.Tensor] = None
+    belief_crossattn_tokens: Optional[torch.Tensor] = None
+    belief_crossattn_token_mask: Optional[torch.Tensor] = None
+    belief_crossattn_emb: Optional[torch.Tensor] = None
 
     def edit_data_type(self, data_type: DataType) -> Text2WorldCondition:
         """Edit the data type of the condition.
@@ -155,6 +165,144 @@ class GeneralConditioner(_GeneralConditioner):
             un_condition: Any = self(data_batch, override_dropout_rate=dropout_rates)
 
         return condition, un_condition
+
+
+class StateTextPrefixAttr(AbstractEmbModel):
+    """Inject adapter state into WAM cross-attention without changing token count.
+
+    The first memory-frame implementation inserted a separate latent temporal
+    frame, which shifts the action/future/value frame indices.  This embedder
+    keeps the original Cosmos latent layout and conditions the WAM by adding a
+    small learned state prefix delta to the existing T5 text embeddings.
+
+    With ``gate_init=0`` the output is exactly the input text embedding, so the
+    official base policy can be loaded and evaluated without an immediate
+    distribution shift.
+    """
+
+    def __init__(
+        self,
+        input_key: list[str],
+        state_dim: int = 36,
+        num_prefix_tokens: int = 8,
+        token_dim: int = 1024,
+        hidden_dim: int = 512,
+        dropout_rate: float = 0.0,
+        gate_init: float = 0.0,
+        zero_init_output: bool = False,
+        zero_preserve: bool = False,
+        zero_preserve_eps: float = 1e-8,
+        token_placement: str = "leading",
+        **_unused_kwargs: object,
+    ) -> None:
+        super().__init__()
+        if len(input_key) != 2:
+            raise ValueError("StateTextPrefixAttr expects input_key=['t5_text_embeddings', 'adapter_state']")
+        self._input_key = input_key
+        self._dropout_rate = dropout_rate
+        self.state_dim = int(state_dim)
+        self.num_prefix_tokens = int(num_prefix_tokens)
+        self.token_dim = int(token_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.zero_preserve = bool(zero_preserve)
+        self.zero_preserve_eps = float(zero_preserve_eps)
+        if token_placement not in {"leading", "padding"}:
+            raise ValueError("token_placement must be 'leading' or 'padding'")
+        self.token_placement = token_placement
+        self.norm = nn.LayerNorm(self.state_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(self.state_dim, self.hidden_dim),
+            nn.SiLU(),
+            nn.Linear(self.hidden_dim, self.num_prefix_tokens * self.token_dim),
+        )
+        if zero_init_output:
+            nn.init.zeros_(self.mlp[-1].weight)
+            nn.init.zeros_(self.mlp[-1].bias)
+        # FSDP fully_shard does not support 0-D parameters. Keep this as a
+        # single-element vector for compatibility with sharded training.
+        self.gate = nn.Parameter(torch.full((1,), float(gate_init), dtype=torch.float32))
+
+    def random_dropout_input(
+        self,
+        in_tensor: torch.Tensor | None,
+        dropout_rate: Optional[float] = None,
+        key: Optional[str] = None,
+    ) -> torch.Tensor | None:
+        if in_tensor is None:
+            return None
+        if key is not None and "t5_text_embeddings" in key:
+            return in_tensor
+        dropout_rate = self.dropout_rate if dropout_rate is None else dropout_rate
+        if dropout_rate <= 0:
+            return in_tensor
+        keep = torch.bernoulli(
+            (1.0 - float(dropout_rate)) * torch.ones(in_tensor.shape[0], device=in_tensor.device)
+        ).to(dtype=in_tensor.dtype)
+        return in_tensor * keep.view(-1, *([1] * (in_tensor.ndim - 1)))
+
+    def forward(self, text_embeddings: torch.Tensor, adapter_state: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        if adapter_state is None:
+            return {"crossattn_emb": text_embeddings}
+        if adapter_state.ndim == 1:
+            adapter_state = adapter_state.unsqueeze(0)
+        if adapter_state.shape[-1] != self.state_dim:
+            raise ValueError(f"Expected adapter_state dim {self.state_dim}, got {adapter_state.shape[-1]}")
+        if text_embeddings.shape[-1] != self.token_dim:
+            raise ValueError(f"Expected text token dim {self.token_dim}, got {text_embeddings.shape[-1]}")
+        if text_embeddings.shape[1] < self.num_prefix_tokens:
+            raise ValueError(
+                f"Need at least {self.num_prefix_tokens} text tokens, got {text_embeddings.shape[1]}"
+            )
+
+        state = adapter_state.to(device=text_embeddings.device, dtype=torch.float32)
+        if state.shape[0] != text_embeddings.shape[0]:
+            if state.shape[0] != 1:
+                raise ValueError(
+                    f"adapter_state batch {state.shape[0]} does not match text batch {text_embeddings.shape[0]}"
+                )
+            state = state.expand(text_embeddings.shape[0], -1)
+        delta = self.mlp(self.norm(state)).reshape(-1, self.num_prefix_tokens, self.token_dim)
+        if self.zero_preserve:
+            present = (torch.linalg.vector_norm(state, dim=-1, keepdim=True) > self.zero_preserve_eps).to(
+                dtype=delta.dtype
+            )
+            delta = delta * present.view(-1, 1, 1)
+        delta = (self.gate.to(dtype=delta.dtype) * delta).to(dtype=text_embeddings.dtype)
+        conditioned = text_embeddings.clone()
+        if self.token_placement == "leading":
+            conditioned[:, : self.num_prefix_tokens, :] = conditioned[:, : self.num_prefix_tokens, :] + delta
+        else:
+            indices = self._padding_token_indices(text_embeddings)
+            scatter_index = indices.unsqueeze(-1).expand(-1, -1, self.token_dim)
+            conditioned.scatter_add_(dim=1, index=scatter_index, src=delta)
+        return {"crossattn_emb": conditioned}
+
+    def _padding_token_indices(self, text_embeddings: torch.Tensor) -> torch.Tensor:
+        batch, seq_len, _ = text_embeddings.shape
+        if seq_len < self.num_prefix_tokens:
+            raise ValueError(
+                f"Need at least {self.num_prefix_tokens} text tokens, got {seq_len}"
+            )
+        norms = torch.linalg.vector_norm(text_embeddings.float(), dim=-1)
+        padding_mask = norms <= self.zero_preserve_eps
+        fallback = torch.arange(
+            seq_len - self.num_prefix_tokens,
+            seq_len,
+            device=text_embeddings.device,
+            dtype=torch.long,
+        )
+        rows = []
+        for batch_index in range(batch):
+            candidates = torch.nonzero(padding_mask[batch_index], as_tuple=False).flatten()
+            rows.append(candidates[: self.num_prefix_tokens] if candidates.numel() >= self.num_prefix_tokens else fallback)
+        return torch.stack(rows, dim=0)
+
+    def details(self) -> str:
+        return (
+            "Output key: [crossattn_emb] with state-conditioned text prefix "
+            f"(state_dim={self.state_dim}, num_prefix_tokens={self.num_prefix_tokens}, "
+            f"placement={self.token_placement}, gate={self.gate.item():.4g})"
+        )
 
 
 class VideoConditioner(GeneralConditioner):
