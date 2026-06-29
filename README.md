@@ -17,6 +17,7 @@ For reviewers, start here instead of reading the whole upstream codebase:
 
 - [FORK_CHANGES.md](FORK_CHANGES.md): what this fork changes, grouped by file.
 - [ROBOCASA_CAUSAL_BELIEF.md](ROBOCASA_CAUSAL_BELIEF.md): method, training/eval contract, and important env flags.
+- [ROBOCASA_BELIEF_V3_INTERVENTION.md](ROBOCASA_BELIEF_V3_INTERVENTION.md): aggressive long-horizon belief branch with wrong-belief intervention losses and runnable scripts.
 
 The original Cosmos Policy README is preserved below for upstream setup,
 installation, and citation context.

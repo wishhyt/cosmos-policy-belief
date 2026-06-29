@@ -777,6 +777,7 @@ robocasa_50_demos_per_task_causal_belief_dataset = L(RoboCasaDataset)(
     memory_frame_missing_policy=os.environ.get("COSMOS_MEMORY_FRAME_MISSING_POLICY", "error"),
     return_memory_frame_negative=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "") != "",
     memory_frame_negative_variant=os.environ.get("COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT", "shuffled"),
+    adapter_state_builder_version=os.environ.get("COSMOS_BELIEF_BUILDER_VERSION", "v1"),
 )
 cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief = LazyDict(
     dict(
@@ -848,6 +849,15 @@ cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief = LazyDict(
                 adapter_state_dit_trainable_patterns=os.environ.get(
                     "COSMOS_ADAPTER_STATE_DIT_TRAINABLE_PATTERNS",
                     "belief_cross_attn,layer_norm_belief_attn,belief_cross_gate",
+                ),
+                adapter_state_counterfactual_loss_weight=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_COUNTERFACTUAL_LOSS_WEIGHT", "0.0")
+                ),
+                adapter_state_counterfactual_margin=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_COUNTERFACTUAL_MARGIN", "0.0")
+                ),
+                adapter_state_behavior_negative_loss_weight=float(
+                    os.environ.get("COSMOS_ADAPTER_STATE_BEHAVIOR_NEGATIVE_LOSS_WEIGHT", "0.0")
                 ),
                 adapter_state_positive_zero_loss_weight=float(
                     os.environ.get("COSMOS_ADAPTER_STATE_POSITIVE_ZERO_LOSS_WEIGHT", "0.08")

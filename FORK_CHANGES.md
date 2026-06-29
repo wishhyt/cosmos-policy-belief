@@ -13,6 +13,12 @@ Current mainline commit:
 d1f4095 Add RoboCasa causal belief mainline
 ```
 
+Current aggressive branch:
+
+```text
+robocasa-belief-v3-intervention
+```
+
 ## Review The Diff
 
 Useful commands:
@@ -103,6 +109,21 @@ cosmos_policy/scripts/train.py
 
 Adds JSONL metrics and training/logging support used by long-running cluster
 jobs.
+
+### RoboCasa belief run scripts
+
+```text
+scripts/robocasa_belief/build_causal_belief_manifest.py
+scripts/robocasa_belief/audit_causal_belief_manifest.py
+scripts/robocasa_belief/train_v3_intervention_multinode32.sh
+scripts/robocasa_belief/eval_8gpu.sh
+scripts/robocasa_belief/eval_causal_belief_8gpu.sh
+scripts/robocasa_belief/eval_all_tasks_partitioned.sh
+```
+
+These scripts are the repository-local entry points for the v3 branch. They
+build causal belief manifests, audit shape/causality, launch the aggressive
+v3 intervention training job, and run single-task or all-task RoboCasa evals.
 
 ### Shared memory-interface utilities
 

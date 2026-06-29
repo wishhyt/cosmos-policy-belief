@@ -48,6 +48,7 @@ from cosmos_policy.datasets.dataset_utils import (
     rescale_data,
     rescale_episode_data,
 )
+from cosmos_policy.experiments.robot.robocasa.robocasa_belief_state import make_wrong_belief_tokens
 from cosmos_policy.utils.utils import duplicate_array
 
 # Set floating point precision to 3 decimal places and disable line wrapping
@@ -87,6 +88,7 @@ class RoboCasaDataset(Dataset):
         memory_frame_missing_policy: str = "error",
         return_memory_frame_negative: bool = False,
         memory_frame_negative_variant: str = "shuffled",
+        adapter_state_builder_version: str = "",
         **unused_kwargs,
     ):
         """
@@ -145,6 +147,10 @@ class RoboCasaDataset(Dataset):
         self.memory_frame_missing_policy = memory_frame_missing_policy
         self.return_memory_frame_negative = bool(return_memory_frame_negative)
         self.memory_frame_negative_variant = memory_frame_negative_variant
+        self.adapter_state_builder_version = adapter_state_builder_version or os.environ.get(
+            "COSMOS_BELIEF_BUILDER_VERSION", "v1"
+        )
+        self._generated_negative_variants = {"shuffled", "wrong_phase", "generated_shuffled"}
 
         allowed_unused_kwargs = {
             # These can leak in from the local LIBERO memory-frame configs when
@@ -170,6 +176,7 @@ class RoboCasaDataset(Dataset):
             "memory_text_field",
             "return_memory_frame_negative",
             "memory_frame_negative_variant",
+            "adapter_state_builder_version",
         }
         unexpected_unused_kwargs = set(unused_kwargs) - allowed_unused_kwargs
         if unexpected_unused_kwargs:
@@ -340,6 +347,7 @@ class RoboCasaDataset(Dataset):
                     self.memory_frame_manifest_path, self.memory_frame_negative_variant
                 )
                 if self.return_memory_frame_negative
+                and self.memory_frame_negative_variant not in self._generated_negative_variants
                 else {}
             )
             print(
@@ -889,6 +897,14 @@ class RoboCasaDataset(Dataset):
     def _lookup_adapter_state_tokens_negative(self, episode_data: dict, relative_step_idx: int):
         if not self.return_memory_frame_negative:
             return self._zero_adapter_state_tokens()
+        if self.memory_frame_negative_variant in self._generated_negative_variants:
+            tokens, mask, sample_weight, _pz_weight = self._lookup_adapter_state_tokens(episode_data, relative_step_idx)
+            negative_tokens, negative_mask = make_wrong_belief_tokens(
+                tokens,
+                mask,
+                self.adapter_state_builder_version,
+            )
+            return negative_tokens, negative_mask, sample_weight, np.asarray(0.0, dtype=np.float32)
         return self._lookup_adapter_state_tokens_from_mapping(
             self._adapter_state_tokens_negative_by_key, episode_data, relative_step_idx
         )

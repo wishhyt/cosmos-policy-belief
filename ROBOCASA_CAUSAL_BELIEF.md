@@ -42,8 +42,8 @@ manual StageSpec oracle
 
 ## Token Contract
 
-`RoboCasaBeliefState` emits `[8,64]` tokens. The current deterministic builder
-uses seven active tokens and leaves one reserved token:
+`RoboCasaBeliefState` emits `[8,64]` tokens. The conservative v1 deterministic
+builder uses seven active tokens and leaves one reserved token:
 
 ```text
 token 0: recurrent summary
@@ -56,8 +56,14 @@ token 6: static task context
 token 7: reserved
 ```
 
-The current builder is intentionally auditable. It is a first-stage online
-belief, not a learned object-state estimator.
+The v1 builder is intentionally auditable. It is a first-stage online belief,
+not a learned object-state estimator.
+
+The aggressive branch documented in
+[ROBOCASA_BELIEF_V3_INTERVENTION.md](ROBOCASA_BELIEF_V3_INTERVENTION.md)
+keeps the same causal input contract but uses all eight tokens for
+long-horizon subgoal state, completion latches, stall/recovery, late-task risk,
+and wrong-belief intervention training.
 
 ## Important Files
 
@@ -96,6 +102,18 @@ belief_mode=task_only
 ```
 
 `online` should outperform `zero` and `shuffled` for the belief to be useful.
+
+## Repository Run Scripts
+
+The cluster/local launch scripts for the current RoboCasa belief line live in:
+
+```text
+scripts/robocasa_belief/build_causal_belief_manifest.py
+scripts/robocasa_belief/audit_causal_belief_manifest.py
+scripts/robocasa_belief/train_v3_intervention_multinode32.sh
+scripts/robocasa_belief/eval_causal_belief_8gpu.sh
+scripts/robocasa_belief/eval_all_tasks_partitioned.sh
+```
 
 ## Key Environment Flags
 

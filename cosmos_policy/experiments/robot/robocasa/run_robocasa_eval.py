@@ -222,6 +222,7 @@ class PolicyEvalConfig:
     # Causal belief adapter parameters
     #################################################################################################################
     belief_mode: str = "none"                                            # none|zero|online|shuffled|task_only
+    belief_builder_version: str = "v1"                                    # v1|v3_intervention
     belief_max_tokens: int = 8                                           # Number of adapter_state_tokens
     belief_token_feature_dim: int = 64                                   # Feature dim for each belief token
 
@@ -277,6 +278,8 @@ def validate_config(cfg: PolicyEvalConfig) -> None:
         raise ValueError("belief_mode currently supports serial inference only; set use_parallel_inference=False.")
     if cfg.belief_mode not in {"none", "zero", "online", "shuffled", "task_only"}:
         raise ValueError(f"Invalid belief_mode={cfg.belief_mode}")
+    if cfg.belief_builder_version not in {"v1", "v3", "v3_intervention"}:
+        raise ValueError(f"Invalid belief_builder_version={cfg.belief_builder_version}")
 
 
 def prepare_observation(obs, flip_images: bool = False):
@@ -410,6 +413,7 @@ def run_episode(
             max_steps=max_steps,
             max_tokens=cfg.belief_max_tokens,
             feature_dim=cfg.belief_token_feature_dim,
+            builder_version=cfg.belief_builder_version,
         )
     # Containers for episode replay images for saving videos
     replay_primary_images = []  # Left third-person camera

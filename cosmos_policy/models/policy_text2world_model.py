@@ -1579,16 +1579,24 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
             self.config.adapter_state_behavior_negative_loss_weight > 0
             and data_batch.get("adapter_state_negative_action") is not None
         )
+        has_positive_adapter_state = (
+            data_batch.get("adapter_state") is not None or data_batch.get("adapter_state_tokens") is not None
+        )
+        has_negative_adapter_state = (
+            data_batch.get("adapter_state_negative") is not None
+            or data_batch.get("adapter_state_tokens_negative") is not None
+        )
         if (
             (
                 self.config.adapter_state_counterfactual_loss_weight > 0
                 or adapter_state_behavior_negative_enabled
             )
-            and data_batch.get("adapter_state_negative") is not None
-            and data_batch.get("adapter_state") is not None
+            and has_negative_adapter_state
+            and has_positive_adapter_state
         ):
             negative_state_batch = dict(data_batch)
-            negative_state_batch["adapter_state"] = data_batch["adapter_state_negative"]
+            if data_batch.get("adapter_state_negative") is not None:
+                negative_state_batch["adapter_state"] = data_batch["adapter_state_negative"]
             if data_batch.get("adapter_state_tokens_negative") is not None:
                 negative_state_batch["adapter_state_tokens"] = data_batch["adapter_state_tokens_negative"]
             if data_batch.get("adapter_state_token_mask_negative") is not None:
