@@ -42,7 +42,8 @@ online RoboCasa state/action/proprio history
 
 The belief is deliberately not written into the T5 task prompt. It enters the
 policy through adapter-state tokens so that train/eval can ablate `online`,
-`zero`, `shuffled`, and `task_only` belief modes.
+strict `zero`, synthetic `shuffled`, `task_static_only`, `progress_only`,
+`action_history_only`, `proprio_only`, and `recurrent_only` belief modes.
 
 ## File Map
 
@@ -82,7 +83,8 @@ cosmos_policy/_src/predict2/networks/minimal_v1_lvg_dit.py
 ```
 
 Adds adapter-state conditioning paths, typed token projection, gated belief
-cross-attention, positive-vs-zero belief loss, and supporting condition fields.
+cross-attention, positive-belief weighted action supervision, temporal stale
+counterfactual loss support, and supporting condition fields.
 
 ### Config and training support
 
@@ -124,6 +126,10 @@ scripts/robocasa_belief/eval_all_tasks_partitioned.sh
 These scripts are the repository-local entry points for the v3 branch. They
 build causal belief manifests, audit shape/causality, launch the aggressive
 v3 intervention training job, and run single-task or all-task RoboCasa evals.
+The default v3 script now uses the clean first-stage protocol: zero-preserve
+enabled, frozen DiT, success_only demos, and same-episode `stale_t32` temporal
+belief negatives. Synthetic shuffled negatives remain available for stress-test
+ablations, but are not the default training negative.
 
 ### Shared memory-interface utilities
 

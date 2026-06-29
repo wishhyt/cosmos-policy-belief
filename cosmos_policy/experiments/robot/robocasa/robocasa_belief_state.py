@@ -283,18 +283,36 @@ class RoboCasaBeliefState:
         mask[: min(active_tokens, self.max_tokens)] = 1.0
         if mode in {"none", "zero"}:
             return np.zeros_like(tokens), np.zeros_like(mask)
-        if mode == "task_only":
+        if mode in {"task_only", "task_static_only"}:
             task_tokens = np.zeros_like(tokens)
             if is_v3_builder(self.builder_version) and self.max_tokens > 7:
-                task_tokens[6] = tokens[6]
                 task_tokens[7] = tokens[7]
                 mask[:] = 0.0
-                mask[6:8] = 1.0
+                mask[7] = 1.0
             elif self.max_tokens > 6:
                 task_tokens[6] = tokens[6]
                 mask[:] = 0.0
                 mask[6] = 1.0
             return task_tokens, mask
+        if is_v3_builder(self.builder_version) and mode in {
+            "progress_only",
+            "action_history_only",
+            "proprio_only",
+            "recurrent_only",
+        }:
+            mode_to_index = {
+                "progress_only": 0,
+                "action_history_only": 1,
+                "proprio_only": 2,
+                "recurrent_only": 6,
+            }
+            idx = mode_to_index[mode]
+            ablated_tokens = np.zeros_like(tokens)
+            if self.max_tokens > idx:
+                ablated_tokens[idx] = tokens[idx]
+                mask[:] = 0.0
+                mask[idx] = 1.0
+            return ablated_tokens, mask
         if mode in {"shuffled", "wrong_phase"}:
             return make_wrong_belief_tokens(tokens, mask, self.builder_version)
         return tokens, mask

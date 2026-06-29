@@ -838,7 +838,7 @@ cosmos_predict2_2b_480p_robocasa_50_demos_per_task_causal_belief = LazyDict(
                     os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_FEATURE_DIM", "64")
                 ),
                 adapter_state_token_num_heads=int(os.environ.get("COSMOS_ADAPTER_STATE_TOKEN_NUM_HEADS", "8")),
-                adapter_state_zero_preserve=os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE", "false").lower()
+                adapter_state_zero_preserve=os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE", "true").lower()
                 == "true",
                 adapter_state_zero_preserve_eps=float(
                     os.environ.get("COSMOS_ADAPTER_STATE_ZERO_PRESERVE_EPS", "1e-8")

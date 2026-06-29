@@ -23,6 +23,7 @@ import os
 import pickle
 import random
 import json
+import re
 
 import h5py
 import numpy as np
@@ -151,6 +152,7 @@ class RoboCasaDataset(Dataset):
             "COSMOS_BELIEF_BUILDER_VERSION", "v1"
         )
         self._generated_negative_variants = {"shuffled", "wrong_phase", "generated_shuffled"}
+        self._temporal_negative_default_offset = int(os.environ.get("COSMOS_MEMORY_FRAME_TEMPORAL_NEGATIVE_OFFSET", "32"))
 
         allowed_unused_kwargs = {
             # These can leak in from the local LIBERO memory-frame configs when
@@ -348,6 +350,7 @@ class RoboCasaDataset(Dataset):
                 )
                 if self.return_memory_frame_negative
                 and self.memory_frame_negative_variant not in self._generated_negative_variants
+                and self._temporal_negative_offset() is None
                 else {}
             )
             print(
@@ -897,6 +900,15 @@ class RoboCasaDataset(Dataset):
     def _lookup_adapter_state_tokens_negative(self, episode_data: dict, relative_step_idx: int):
         if not self.return_memory_frame_negative:
             return self._zero_adapter_state_tokens()
+        temporal_offset = self._temporal_negative_offset()
+        if temporal_offset is not None:
+            if relative_step_idx < temporal_offset:
+                return self._zero_adapter_state_tokens()
+            return self._lookup_adapter_state_tokens_from_mapping(
+                self._adapter_state_tokens_by_key,
+                episode_data,
+                relative_step_idx - temporal_offset,
+            )
         if self.memory_frame_negative_variant in self._generated_negative_variants:
             tokens, mask, sample_weight, _pz_weight = self._lookup_adapter_state_tokens(episode_data, relative_step_idx)
             negative_tokens, negative_mask = make_wrong_belief_tokens(
@@ -908,6 +920,23 @@ class RoboCasaDataset(Dataset):
         return self._lookup_adapter_state_tokens_from_mapping(
             self._adapter_state_tokens_negative_by_key, episode_data, relative_step_idx
         )
+
+    def _temporal_negative_offset(self) -> int | None:
+        variant = (self.memory_frame_negative_variant or "").lower()
+        if variant in {"stale", "past", "same_episode_past"}:
+            return self._temporal_negative_default_offset
+        match = re.fullmatch(r"(?:stale|past|same_episode_past)_t?([0-9]+)", variant)
+        if match:
+            return int(match.group(1))
+        return None
+
+    def _adapter_state_counterfactual_weight(self, relative_step_idx: int) -> np.ndarray:
+        if not self.return_memory_frame_negative:
+            return np.asarray(0.0, dtype=np.float32)
+        temporal_offset = self._temporal_negative_offset()
+        if temporal_offset is not None and relative_step_idx < temporal_offset:
+            return np.asarray(0.0, dtype=np.float32)
+        return np.asarray(1.0, dtype=np.float32)
 
     def __len__(self):
         """Returns the total number of samples in the dataset."""
@@ -1258,6 +1287,7 @@ class RoboCasaDataset(Dataset):
             _sample_weight_negative,
             _adapter_state_positive_zero_weight_negative,
         ) = self._lookup_adapter_state_tokens_negative(episode_data, relative_step_idx)
+        adapter_state_counterfactual_weight = self._adapter_state_counterfactual_weight(relative_step_idx)
 
         sample_dict = {
             "video": images,
@@ -1300,6 +1330,7 @@ class RoboCasaDataset(Dataset):
             "adapter_state_token_mask_negative": adapter_state_token_mask_negative,
             "sample_weight": sample_weight,
             "adapter_state_positive_zero_weight": adapter_state_positive_zero_weight,
+            "adapter_state_counterfactual_weight": adapter_state_counterfactual_weight,
         }
 
         return sample_dict

@@ -221,7 +221,7 @@ class PolicyEvalConfig:
     #################################################################################################################
     # Causal belief adapter parameters
     #################################################################################################################
-    belief_mode: str = "none"                                            # none|zero|online|shuffled|task_only
+    belief_mode: str = "none"                                            # none|zero|online|shuffled|task_static_only|progress_only|action_history_only|proprio_only|recurrent_only
     belief_builder_version: str = "v1"                                    # v1|v3_intervention
     belief_max_tokens: int = 8                                           # Number of adapter_state_tokens
     belief_token_feature_dim: int = 64                                   # Feature dim for each belief token
@@ -276,7 +276,20 @@ def validate_config(cfg: PolicyEvalConfig) -> None:
         raise ValueError("Parallel inference is enabled but `num_queries_best_of_n <= 1`!")
     if cfg.use_parallel_inference and cfg.belief_mode != "none":
         raise ValueError("belief_mode currently supports serial inference only; set use_parallel_inference=False.")
-    if cfg.belief_mode not in {"none", "zero", "online", "shuffled", "task_only"}:
+    valid_belief_modes = {
+        "none",
+        "zero",
+        "online",
+        "shuffled",
+        "wrong_phase",
+        "task_only",
+        "task_static_only",
+        "progress_only",
+        "action_history_only",
+        "proprio_only",
+        "recurrent_only",
+    }
+    if cfg.belief_mode not in valid_belief_modes:
         raise ValueError(f"Invalid belief_mode={cfg.belief_mode}")
     if cfg.belief_builder_version not in {"v1", "v3", "v3_intervention"}:
         raise ValueError(f"Invalid belief_builder_version={cfg.belief_builder_version}")

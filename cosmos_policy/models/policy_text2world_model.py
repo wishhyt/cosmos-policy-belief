@@ -1654,17 +1654,40 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
                 negative_action_loss = self._frame_loss_per_sample(
                     negative_state_kendall_loss, data_batch["action_latent_idx"]
                 )
-                adapter_state_counterfactual_loss = torch.relu(
+                counterfactual_valid = None
+                counterfactual_weight = data_batch.get("adapter_state_counterfactual_weight")
+                if counterfactual_weight is not None:
+                    counterfactual_valid = counterfactual_weight.to(
+                        device=positive_action_loss.device,
+                        dtype=positive_action_loss.dtype,
+                    ).reshape(-1)
+                if (
+                    counterfactual_valid is None
+                    or counterfactual_valid.numel() != positive_action_loss.numel()
+                ):
+                    counterfactual_valid = torch.ones_like(positive_action_loss)
+                counterfactual_valid = counterfactual_valid.clamp_min(0.0)
+                counterfactual_valid_indicator = (counterfactual_valid > 0).to(dtype=positive_action_loss.dtype)
+                counterfactual_hinge = torch.relu(
                     float(self.config.adapter_state_counterfactual_margin)
                     + positive_action_loss
                     - negative_action_loss
-                ).mean()
+                )
+                adapter_state_counterfactual_loss = (
+                    counterfactual_hinge * counterfactual_valid
+                ).sum() / counterfactual_valid.sum().clamp_min(1.0)
                 reduced_kendall_loss = reduced_kendall_loss + (
                     float(self.config.adapter_state_counterfactual_loss_weight) * adapter_state_counterfactual_loss
                 )
                 output_batch["adapter_state_counterfactual_loss"] = adapter_state_counterfactual_loss
-                output_batch["adapter_state_counterfactual_positive_action_loss"] = positive_action_loss.mean()
-                output_batch["adapter_state_counterfactual_negative_action_loss"] = negative_action_loss.mean()
+                output_batch["adapter_state_counterfactual_positive_action_loss"] = (
+                    positive_action_loss.detach() * counterfactual_valid
+                ).sum() / counterfactual_valid.sum().clamp_min(1.0)
+                output_batch["adapter_state_counterfactual_negative_action_loss"] = (
+                    negative_action_loss.detach() * counterfactual_valid
+                ).sum() / counterfactual_valid.sum().clamp_min(1.0)
+                output_batch["adapter_state_counterfactual_valid_rate"] = counterfactual_valid_indicator.mean()
+                output_batch["adapter_state_counterfactual_weight_mean"] = counterfactual_valid.mean()
                 output_batch["adapter_state_counterfactual_negative_action_mse_loss"] = negative_state_output_batch[
                     "all_samples_action_mse_loss"
                 ]

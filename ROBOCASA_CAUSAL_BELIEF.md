@@ -98,10 +98,16 @@ belief_mode=none
 belief_mode=zero
 belief_mode=online
 belief_mode=shuffled
-belief_mode=task_only
+belief_mode=task_static_only
+belief_mode=progress_only
+belief_mode=action_history_only
+belief_mode=proprio_only
+belief_mode=recurrent_only
 ```
 
-`online` should outperform `zero` and `shuffled` for the belief to be useful.
+`online` should outperform `none` / strict `zero` for the belief to be useful.
+`shuffled` is kept as a stress test; the cleaner training negative for the v3
+branch is same-episode stale belief, for example `stale_t32`.
 
 ## Repository Run Scripts
 
@@ -129,25 +135,34 @@ COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_RETRIEVAL_GATE_INIT=0.05
 COSMOS_ADAPTER_STATE_BELIEF_CROSSATTN_INCLUDE_RAW_TOKENS=true
 COSMOS_ADAPTER_STATE_FREEZE_DIT=true
 COSMOS_ADAPTER_STATE_DIT_TRAINABLE_PATTERNS=belief_cross_attn,layer_norm_belief_attn,belief_cross_gate
-COSMOS_ADAPTER_STATE_POSITIVE_ZERO_LOSS_WEIGHT=0.03
-COSMOS_ADAPTER_STATE_POSITIVE_ZERO_MARGIN=0.001
+COSMOS_ADAPTER_STATE_ZERO_PRESERVE=true
+COSMOS_ADAPTER_STATE_POSITIVE_ZERO_LOSS_WEIGHT=0.12
+COSMOS_ADAPTER_STATE_POSITIVE_ZERO_MARGIN=0.003
+COSMOS_ADAPTER_STATE_COUNTERFACTUAL_LOSS_WEIGHT=0.20
+COSMOS_ADAPTER_STATE_COUNTERFACTUAL_MARGIN=0.006
 COSMOS_MEMORY_FRAME_VARIANT=online
+COSMOS_MEMORY_FRAME_NEGATIVE_VARIANT=stale_t32
 COSMOS_MEMORY_FRAME_MISSING_POLICY=error
 ```
 
-These values document the current frozen-DiT belief-adapter stage. Future
-stronger training should add wrong/stale belief negatives and late-task/recovery
-weights.
+These values document the current clean frozen-DiT belief-adapter stage:
+success-only demos, strict zero preservation, and temporal stale negatives from
+the same episode. The older full-DiT finetune plus all-episodes rollout recipe
+is treated as a later adaptation stage, not the default method claim.
 
 ## Current Limitation
 
 The current belief provides causal progress/action/proprio/staleness signals,
-but it is not yet a visual object-state belief. For long-horizon completion, the
-next stage should strengthen the objective:
+but it is not yet a visual object-state belief. The positive-zero term is also
+not a symmetric contrastive proof because the zero branch is evaluated under
+`torch.no_grad()`; it is best read as positive-belief weighted action
+supervision. For long-horizon completion, the next stage should strengthen the
+objective:
 
 ```text
-correct belief vs zero belief
-correct belief vs wrong_phase / stale / shuffled belief
+online belief vs none / strict zero eval
+correct belief vs same-episode stale temporal belief
+action + future proprio + value belief gains
 late-task and recovery-weighted action loss
 partial policy adaptation after belief ablations separate
 ```
